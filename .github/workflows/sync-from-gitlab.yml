@@ -12,7 +12,7 @@ jobs:
       contents: write     # Required so the workflow can push commits
     steps:
       - name: Checkout GitHub repo
-        uses: actions/checkout@v4
+        uses: actions/checkout@v7
         with:
           fetch-depth: 0  # Fetches full git history to prevent merge errors
           token: ${{ secrets.SYNC_TOKEN }}

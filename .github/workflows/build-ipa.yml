@@ -174,7 +174,7 @@ jobs:
     steps:
       - uses: levibostian/action-hide-sensitive-inputs@39cfbde19b3251728d2357dd0648172d1202c1ee # v1
 
-      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           ref: ${{ inputs.sha || github.sha }}
           persist-credentials: false
@@ -237,7 +237,7 @@ jobs:
             cargo -V
           } | shasum -a 256 | awk '{print "toolchain=" $1}' >> "$GITHUB_OUTPUT"
 
-      - uses: actions/setup-go@44694675825211faa026b3c33043df3e48a5fa00 # v6.0.0
+      - uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
         if: inputs.enable_wireguard
         with:
           go-version-file: WireGuard/go.mod
@@ -252,7 +252,7 @@ jobs:
       - name: Install cyan
         run: python3 -m pip install --break-system-packages git+https://github.com/asdfzxcvbn/pyzule-rw.git
 
-      - uses: actions/cache@caa296126883cff596d87d8935842f9db880ef25 # v5
+      - uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         with:
           path: out/extension
           key: extension-${{ steps.spotify.outputs.version }}-${{ hashFiles('extension/LiveActivity/**', 'extension/OpenInRetrine/**', 'extension/OpenInRetrineSafari/**', 'icons/Disco_Violet.png', 'tweak/Sources/Shared/LiveActivity/**', 'tweak/Sources/Shared/Navigation/LinkURL.*', 'scripts/build-extension.sh', 'scripts/extension-plist.py') }}
@@ -263,7 +263,7 @@ jobs:
       # Reuse just the iOS static library across app changes. No IPA data enters this cache.
       - name: Restore compiled Clover library
         id: clover
-        uses: actions/cache/restore@caa296126883cff596d87d8935842f9db880ef25 # v5
+        uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         with:
           path: vendor/clover-wgsl/build/ios/libclover_wgsl.a
           key: clover-ios-v1-${{ runner.arch }}-${{ steps.sdk.outputs.toolchain }}-${{ hashFiles('vendor/clover-wgsl/**') }}
@@ -290,7 +290,7 @@ jobs:
       # Save it before the app build so a later compiler error doesn't cost another Rust build.
       - name: Save compiled Clover library
         if: steps.clover.outputs.cache-hit != 'true' && steps.clover.outputs.cache-primary-key != ''
-        uses: actions/cache/save@caa296126883cff596d87d8935842f9db880ef25 # v5
+        uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         with:
           path: vendor/clover-wgsl/build/ios/libclover_wgsl.a
           key: ${{ steps.clover.outputs.cache-primary-key }}
