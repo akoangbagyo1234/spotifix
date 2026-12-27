@@ -6,16 +6,28 @@
 @interface SGRMorphAttachment : UIView
 @property(nonatomic,copy) dispatch_block_t retired;
 @end
-@interface CoverOwner : NSObject
+@interface CoverOwner : UIView
 @property(nonatomic,readonly) UIColor *fieldColor;
 - (void)claim:(id)owner active:(BOOL)active;
 @end
+@implementation CoverOwner
+- (void)claim:(id)owner active:(BOOL)active {}
+@end
+static CoverOwner *cityField;
+static CALayer *city;
+static CALayer *SGRPlayerMorphBackdrop(UIView *container, CGFloat *feather) {
+    if (!cityField) return nil;
+    city = [CALayer layer];
+    city.bounds = (CGRect){CGPointZero,container.bounds.size};
+    return city;
+}
 static UIImageView *sleeve;
-static const CGFloat SGRRadiusArtwork = 12;
 static NSString *const SGCurrentArtworkDidChange = @"harness.art";
-static CGFloat SGRPlayerCoverScale(void) { return 0.73; }
+static CGFloat SGRPlayerCoverRadius(CGFloat side, BOOL thumbnail) { return 12 * .73; }
 static CGRect SGRPlayerCoverFrameIn(UIView *host) { return [host convertRect:sleeve.bounds fromView:sleeve]; }
 static CGRect SGRPlayerOpeningCoverIn(UIView *host) { return CGRectNull; }
+static UIView *header;
+static UIView *SGRPlayerOpeningHeaderIn(UIView *host) { return header; }
 static CGRect SGRNowPlayingCardFrameIn(UIView *host, CGFloat *radius) {
     *radius = 25;
     return CGRectMake(12, 720, 369, 58);
@@ -27,6 +39,7 @@ static CGRect SGRNowPlayingArtworkFrameIn(UIView *host, CGFloat *radius) {
 void SGAlbumCoverMarkOwnedImageView(UIImageView *view) {}
 #define SGRPlayerCoverCDFrameIn(host, phase) CGRectNull
 #define SGRPlayerCoverHidden() NO
+#define SGRFocus() NO
 #define SGRPlayerSetCoverHidden(hiddenValue) sleeve.hidden = (hiddenValue)
 static UIImage *currentArtwork;
 static UIView *barCard;
@@ -43,7 +56,7 @@ static UIView *SGRNowPlayingCardSource(UIView **glass) {
 }
 #define SGCurrentArtwork() currentArtwork
 #define SGRPlayerBackdropShowing() YES
-#define SGRPlayerField() ((CoverOwner *)nil)
+#define SGRPlayerField() cityField
 #define SGRInlineGlassSource(shift) nil
 #define SGRCopyBarGlass(glass) [UIView new]
 #define SGRExtraCovers() ((CoverOwner *)nil)
@@ -148,19 +161,28 @@ int main(void) { @autoreleasepool { @try {
     UILabel *title = [[UILabel alloc] initWithFrame:CGRectMake(24, 550, 260, 24)];
     title.text = @"A long track title that is wider than its available space";
     [overlay addSubview:title];
+    cityField = [[CoverOwner alloc] initWithFrame:overlay.bounds];
+    [overlay insertSubview:cityField atIndex:0];
     SGRMorphRoute *route = [SGRMorphRoute new];
     route.closing = route.drag = route.live = YES;
     SGRPlayerMorph *morph = [[SGRPlayerMorph alloc] initWithContainer:container overlay:overlay bar:nil route:route];
-    [morph apply:0.45];
+    [morph apply:0.45 presentation:nil];
+    HARNESS_CHECK(city.superlayer == cityField.layer && city.mask.bounds.size.height > 500);
+    CGFloat closeHeight = city.mask.bounds.size.height;
+    CGRect closeFrame = city.frame;
+    [morph apply:.8 presentation:nil];
+    HARNESS_CHECK(fabs(city.mask.bounds.size.height - (720 + 852 * .32) * .2) < .001);
+    [morph apply:.45 presentation:nil];
+    HARNESS_CHECK(city.mask.bounds.size.height == closeHeight && CGRectEqualToRect(city.frame, closeFrame));
     UIView *flyer = container.subviews.lastObject;
     HARNESS_CHECK(sleeve.hidden && flyer.frame.size.width < 200);
     currentArtwork = nil;
     [NSNotificationCenter.defaultCenter postNotificationName:SGCurrentArtworkDidChange object:nil];
-    [morph apply:0.6];
+    [morph apply:0.6 presentation:nil];
     HARNESS_CHECK(!sleeve.hidden && !((UIImageView *)flyer).image);
     currentArtwork = [UIImage systemImageNamed:@"star.fill"];
     [NSNotificationCenter.defaultCenter postNotificationName:SGCurrentArtworkDidChange object:nil];
-    [morph apply:1];
+    [morph apply:1 presentation:nil];
     HARNESS_CHECK(sleeve.hidden && ((UIImageView *)flyer).image == currentArtwork);
     CGRect frame = flyer.frame;
     CGPoint leading = [title convertPoint:CGPointZero toView:container];
@@ -168,6 +190,9 @@ int main(void) { @autoreleasepool { @try {
     [morph finish];
     [morph finish];
     HARNESS_CHECK(retiredMorph == morph && retirements == 1);
+    HARNESS_CHECK(!city.superlayer && !city.animationKeys.count && cityField.superview == overlay);
+    [cityField removeFromSuperview];
+    cityField = nil;
     HARNESS_CHECK(!sleeve.hidden && sleeve.superview == overlay && !flyer.superview);
     CGRect restored = SGRPlayerCoverFrameIn(container);
     CGFloat pixels = container.traitCollection.displayScale;
@@ -182,6 +207,9 @@ int main(void) { @autoreleasepool { @try {
     barCard = [[UIView alloc] initWithFrame:CGRectMake(12, 720, 369, 58)];
     barCard.traitOverrides.displayScale = 3;
     [container insertSubview:barCard belowSubview:overlay];
+    header = [[UIView alloc] initWithFrame:CGRectMake(0, 56, 393, 44)];
+    header.alpha = .75;
+    [overlay addSubview:header];
     UIImage *placeholder = sleeve.image;
     UIImage *replacement = currentArtwork;
     NSArray *resting = container.subviews;
@@ -191,32 +219,39 @@ int main(void) { @autoreleasepool { @try {
         SGRMorphRoute *opening = [SGRMorphRoute new];
         opening.opening = YES;
         SGRPlayerMorph *flight = [[SGRPlayerMorph alloc] initWithContainer:container overlay:overlay bar:nil route:opening];
-        [flight apply:.25];
+        [flight apply:.25 presentation:nil];
         UIImageView *art = (id)container.subviews.lastObject;
         UIView *thumbnail = nil;
         for (UIView *view in container.subviews)
             if (CGRectEqualToRect(view.frame, barCard.frame) && view != barCard) thumbnail = view.subviews.lastObject;
         HARNESS_CHECK(thumbnail && !thumbnail.hidden && !sleeve.hidden && sleeve.image == placeholder);
-        HARNESS_CHECK(![flight fliesSleeve] && !art.image);
+        HARNESS_CHECK(![flight fliesSleeve] && !art.image && !header.layer.mask);
         if (deliver) {
             currentArtwork = replacement;
             [NSNotificationCenter.defaultCenter postNotificationName:SGCurrentArtworkDidChange object:nil];
-            [flight apply:.6];
+            [flight apply:.75 presentation:nil];
             HARNESS_CHECK([flight fliesSleeve] && sleeve.hidden && thumbnail.hidden);
             HARNESS_CHECK(art.image == replacement && !art.hidden && art.alpha == 1 && art.bounds.size.width > 42);
+            CGRect early = header.layer.mask.frame;
+            HARNESS_CHECK(header.layer.mask && CGRectGetMaxY(early) <= .001 && header.alpha == .75);
+            [flight apply:.85 presentation:nil];
+            HARNESS_CHECK(CGRectContainsRect(header.layer.mask.frame, header.bounds));
+            [flight apply:.75 presentation:nil];
+            HARNESS_CHECK(CGRectEqualToRect(early, header.layer.mask.frame));
             if (cancel) {
                 currentArtwork = nil;
                 [NSNotificationCenter.defaultCenter postNotificationName:SGCurrentArtworkDidChange object:nil];
-                HARNESS_CHECK(![flight fliesSleeve] && !sleeve.hidden && !thumbnail.hidden && !art.image);
+                HARNESS_CHECK(![flight fliesSleeve] && !sleeve.hidden && !thumbnail.hidden && !art.image && !header.layer.mask);
                 currentArtwork = replacement;
                 [NSNotificationCenter.defaultCenter postNotificationName:SGCurrentArtworkDidChange object:nil];
             }
         }
-        [flight apply:1];
+        [flight apply:1 presentation:nil];
         [flight landOpeningCoverAtProgress:1 cancelled:cancel];
         NSUInteger before = retirements;
         [flight finish];
         HARNESS_CHECK(retiredMorph == flight && retirements == before + 1);
+        HARNESS_CHECK(!header.layer.mask && header.alpha == .75);
         HARNESS_CHECK(!sleeve.hidden && !overlay.layer.mask && [container.subviews isEqual:resting]);
         if (cancel) HARNESS_CHECK([overlay.subviews isEqual:native]);
         else {
@@ -230,6 +265,32 @@ int main(void) { @autoreleasepool { @try {
     open(NO, YES);
     open(YES, YES);
     open(YES, NO);
+    CALayer *nativeMask = [CALayer layer];
+    header.layer.mask = nativeMask;
+
+    // On a cold open the field may arrive after the first transition tick.
+    cityField = [[CoverOwner alloc] initWithFrame:overlay.bounds];
+    SGRMorphRoute *cold = [SGRMorphRoute new];
+    cold.opening = YES;
+    SGRPlayerMorph *reveal = [[SGRPlayerMorph alloc] initWithContainer:container overlay:overlay bar:nil route:cold];
+    [reveal apply:.15 presentation:nil];
+    HARNESS_CHECK(!city.superlayer);
+    [overlay insertSubview:cityField atIndex:0];
+    [reveal apply:.5 presentation:nil];
+    HARNESS_CHECK(city.superlayer == cityField.layer && fabs(city.mask.bounds.size.height - (720 + 852 * .32) * .5) < .001);
+    HARNESS_CHECK(city.transform.m11 == 1 && city.position.x == 0);
+    [reveal apply:.25 presentation:nil];
+    HARNESS_CHECK(city.transform.m11 > 1);
+    [reveal apply:1 presentation:nil];
+    HARNESS_CHECK(CGRectIsEmpty(city.mask.bounds));
+    [reveal apply:0 presentation:nil];
+    HARNESS_CHECK(city.mask.bounds.size.height > 852);
+    [reveal finish];
+    HARNESS_CHECK(header.layer.mask == nativeMask);
+    HARNESS_CHECK(!city.superlayer && !city.animationKeys.count);
+    [cityField removeFromSuperview];
+    cityField = nil;
+    puts("PASS Night City reveal follows reversal, late layout and cancellation");
     puts("PASS opening without art: delayed sleeve lands once, cancellation and withdrawal restore native art");
     return 0;
 } @catch (NSException *e) { HARNESS_FAIL(@"%@", e); } } }

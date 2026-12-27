@@ -15,7 +15,7 @@
 // Shared lookup for language tables and the Spotifix artwork, both injected and jailbroken.
 NSBundle *SGResourceBundle(void);
 
-// Stored indices follow the menu: System, English, Korean, Spanish, French, Russian, Vietnamese, Simplified Chinese. Read once per launch.
+// Stored indices follow the menu: System, English, Korean, Spanish, French, Russian, Vietnamese, Simplified Chinese, Italian. Read once per launch.
 #define SGKeyLanguage @"spotifyglass.language"
 
 NSBundle *SGResourceBundle(void);
@@ -25,3 +25,4 @@ NSString *SGL(NSString *key, NSString *english) NS_FORMAT_ARGUMENT(2);
 
 // The language the mod's screens are in this launch: an .lproj of the bundle's, or "en".
 NSString *SGLanguage(void);
+NSArray<NSString *> *SGClassicModeTitles(void);

@@ -91,6 +91,9 @@ extern NSNotificationName const SGRPlayerPhotoDidChangeNotification;
 void SGRPlayerBackdropLaidOut(SGRArtworkField *field);
 // Whether black or a photo lies over the field.
 BOOL SGRPlayerBackdropShowing(void);
+BOOL SGRPlayerCinemaShowing(void);
+// Optional page artwork for the compact transition. Owned by one morph.
+CALayer *SGRPlayerMorphBackdrop(UIView *container, CGFloat *feather);
 // The lyrics came or went: the photo takes a little more dim and a blur behind them.
 void SGRPlayerBackdropLyricsChanged(void);
 // A view drawing the chosen black or photo, for the Player page's card; nil for the artwork's choices.
@@ -160,6 +163,7 @@ void SGRPlayerCancelTrackMotion(void);
 // when no cover has laid out.
 CGRect SGRPlayerCoverFrameIn(UIView *host);
 CGRect SGRPlayerOpeningCoverIn(UIView *host);
+UIView *SGRPlayerOpeningHeaderIn(UIView *host);
 void SGRPlayerLandOpeningCover(UIView *host);
 CGRect SGRPlayerCoverCDFrameIn(UIView *host, CFTimeInterval *phase);
 
@@ -176,6 +180,8 @@ void SGRPlayerMorphSetCoverProvider(BOOL (^replaced)(void));
 // The scale the cover is drawn at: 1 while playing, its shrink while paused, so a stand-in can draw its
 // corners the size the cover's are.
 CGFloat SGRPlayerCoverScale(void);
+// Corners in screen points at the expanded or lyric-thumbnail endpoint.
+CGFloat SGRPlayerCoverRadius(CGFloat displayedSide, BOOL thumbnail);
 // The band that cover sits in -- the room the player gives its artwork, between the header row and the
 // title -- in `host`'s coordinates; CGRectNull when no cover has laid out.
 CGRect SGRPlayerArtworkAreaIn(UIView *host);

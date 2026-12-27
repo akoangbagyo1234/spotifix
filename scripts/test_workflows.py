@@ -35,6 +35,15 @@ class IPABuildTests(unittest.TestCase):
         setup = next(i for i, s in enumerate(self.steps) if s.get("uses") == "./.github/actions/setup-theos")
         self.assertLess(validate, setup)
 
+    def test_all_packages_use_the_same_settings_across_runner_changes(self):
+        workflow = (WORKFLOWS / "build-ipa.yml").read_text(encoding="utf-8")
+        self.assertNotIn("SG_PERSONAL", workflow)
+        self.assertNotIn("wireguard", workflow.lower())
+        self.assertNotIn("actions/setup-go@", workflow)
+        build = next(s for s in self.steps if s.get("name") == "Build IPA")
+        self.assertIn("inputs.enable_pixie", build["env"]["PIXIE"])
+        self.assertTrue(any("verify_package(archive, app)" in s.get("run", "") for s in self.steps))
+
     def test_manual_upload_and_retry_package_only_spotifix(self):
         action = GITHUB / "actions/publish-ipa/action.yml"
         steps = yaml.safe_load(action.read_text(encoding="utf-8"))["runs"]["steps"]
