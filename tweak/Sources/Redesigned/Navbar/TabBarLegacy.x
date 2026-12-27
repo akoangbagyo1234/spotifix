@@ -75,12 +75,6 @@
 @implementation SGRRollInk
 @end
 
-@interface SGRModeTabSurface : UIView
-@end
-@implementation SGRModeTabSurface
-+ (Class)layerClass { return CAGradientLayer.class; }
-@end
-
 @implementation SGRLegacyPlatterView {
     __weak UITabBar *_bar;
     UIView *_white, *_accent;
@@ -96,10 +90,9 @@
 - (instancetype)initWithFrame:(CGRect)frame {
     if (!(self = [super initWithFrame:frame])) return nil;
     self.overrideUserInterfaceStyle = UIUserInterfaceStyleDark;
-    if (SGCurrentVisualMode()) {
+    if (SGRUsesCustomTabSurface()) {
         _surface = [SGRModeTabSurface new];
         _surface.userInteractionEnabled = NO;
-        SGRModeGradient((CAGradientLayer *)_surface.layer, SGRModeBar);
         [self addSubview:_surface];
     }
     _lens = [SGRLegacyLens new];
@@ -210,7 +203,7 @@
         UIButton *button = (id)_white.subviews[i];
         [button layoutIfNeeded];
         SGRRollInk *ink = [self copyInk:button];
-        if (_bar.selectedItem == _bar.items[i] && (_surface || SGHidden(SGRKeyNavbarLensAccent)))
+        if (_bar.selectedItem == _bar.items[i] && (SGCurrentVisualMode() || SGHidden(SGRKeyNavbarLensAccent)))
             ink.glyph.tintColor = ink.name.textColor = _bar.tintColor;
         [_ink setObject:ink forKey:sources[i]];
     }
@@ -220,7 +213,7 @@
     SGRRollInk *ink = [SGRRollInk new];
     ink.glyph = [[UIImageView alloc] initWithImage:button.configuration.image];
     ink.glyph.contentMode = UIViewContentModeScaleAspectFit;
-    ink.glyph.tintColor = _surface ? SGRBarTextInk(NO) : UIColor.whiteColor;
+    ink.glyph.tintColor = SGCurrentVisualMode() ? SGRTabIdleInk() : UIColor.whiteColor;
     ink.glyph.frame = [button.imageView convertRect:button.imageView.bounds toView:_roll];
     ink.name = [UILabel new];
     ink.name.attributedText = button.configuration.attributedTitle;
@@ -269,7 +262,7 @@
     }
     UIView *clip = [[UIView alloc] initWithFrame:target];
     clip.backgroundColor = UIColor.blackColor;
-    clip.layer.cornerRadius = previous.size.height/2;
+    clip.layer.cornerRadius = _surface ? _surface.layer.cornerRadius : previous.size.height/2;
     _roll.maskView = clip;
     CAKeyframeAnimation *clipSlide = [slide copy];
     clipSlide.values = @[@(CGRectGetMidX(previous)),@(CGRectGetMidX(previous)+(shrinking ? shift : -shift)),@(CGRectGetMidX(target))];
@@ -308,7 +301,7 @@
     if (!CGRectEqualToRect(self.frame,frame)) self.frame = frame;
     if (_surface) {
         _surface.frame = self.bounds;
-        _surface.layer.cornerRadius = SGCurrentVisualMode() == SGModePixelCity ? 2 : SGAeroMode() ? 18 : self.bounds.size.height/2;
+        _surface.layer.cornerRadius = SGRModeSurfaceRadius(SGRModeTabs, MIN(width, self.bounds.size.height));
     } else {
         static char key;
         UIView *pane = SGRGlassCapsuleInside(self,&key,self.bounds.size,NO);
@@ -318,8 +311,8 @@
     }
     _accent.superview.frame = self.bounds;
     for (UIView *group in @[_white,_accent]) {
-        UIColor *color = group == _accent && (_surface || SGHidden(SGRKeyNavbarLensAccent)) ? bar.tintColor :
-                         _surface ? SGRBarTextInk(NO) : UIColor.whiteColor;
+        UIColor *color = group == _accent && (SGCurrentVisualMode() || SGHidden(SGRKeyNavbarLensAccent)) ? bar.tintColor :
+                         SGCurrentVisualMode() ? SGRTabIdleInk() : UIColor.whiteColor;
         group.frame = self.bounds;
         while (group.subviews.count > count) [group.subviews.lastObject removeFromSuperview];
         for (NSUInteger i=0; i<count; i++) {
@@ -340,8 +333,8 @@
                 config.imagePlacement = NSDirectionalRectEdgeTop;
                 config.baseForegroundColor = color;
                 if (item.title.length) {
-                    UIFont *font = SGCurrentVisualMode() == SGModePixelCity ? [UIFont monospacedSystemFontOfSize:10 weight:UIFontWeightBold] :
-                                   [UIFont systemFontOfSize:10 weight:UIFontWeightSemibold];
+                    UIFont *font = [UIFont systemFontOfSize:10 weight:UIFontWeightSemibold];
+                    if (!SGModeCinema(SGCurrentVisualMode())) font = SGRModeLabelFont(font, UIFontWeightSemibold);
                     config.attributedTitle = [[NSAttributedString alloc] initWithString:item.title attributes:@{NSFontAttributeName:font}];
                 }
                 config.contentInsets = NSDirectionalEdgeInsetsZero;

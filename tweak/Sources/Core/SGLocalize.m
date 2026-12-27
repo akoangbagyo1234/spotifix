@@ -105,7 +105,7 @@ static void load(void) {
     dispatch_once(&once, ^{
         NSInteger choice = [NSUserDefaults.standardUserDefaults integerForKey:SGKeyLanguage];
         // Append only. Existing installs keep their selected language.
-        NSArray<NSString *> *languages = @[@"en", @"ko", @"es", @"fr", @"ru", @"vi", @"zh-Hans"];
+        NSArray<NSString *> *languages = @[@"en", @"ko", @"es", @"fr", @"ru", @"vi", @"zh-Hans", @"it"];
         NSString *wanted = choice > 0 && choice <= (NSInteger)languages.count ? languages[choice - 1] : appLanguage();
         if ([wanted isEqualToString:@"en"]) return;
         NSBundle *bundle = SGResourceBundle();
@@ -154,4 +154,19 @@ NSString *SGL(NSString *key, NSString *english) {
 NSString *SGLanguage(void) {
     load();
     return sg_language;
+}
+
+NSArray<NSString *> *SGClassicModeTitles(void) {
+    return @[SGL(@"settings.visual_mode.normal", @"Normal"),
+             SGL(@"settings.visual_mode.day", @"Aero Day"),
+             SGL(@"settings.visual_mode.night", @"Aero Night"),
+             SGL(@"settings.visual_mode.pixel", @"Pixel City"),
+             SGL(@"settings.visual_mode.bubbles", @"Bubbles"),
+             SGL(@"settings.visual_mode.night_city", @"Night City"),
+             SGL(@"settings.visual_mode.periapsis", @"Periapsis"),
+             SGL(@"settings.visual_mode.rain", @"Digital Rain"),
+             SGL(@"settings.visual_mode.aurora", @"Aurora"),
+             SGL(@"settings.visual_mode.sundown", @"Route 66"),
+             SGL(@"settings.visual_mode.luna", @"Luna XP"),
+             SGL(@"settings.visual_mode.tokyo_stereo", @"Tokyo Stereo")];
 }

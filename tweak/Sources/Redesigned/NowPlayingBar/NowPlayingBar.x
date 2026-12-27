@@ -208,8 +208,8 @@ static void watchCard(UIView *host, CGRect card, CGFloat radius) {
 }
 
 static CGFloat cardRadius(CGFloat height) {
-    if (SGCurrentVisualMode() == SGModePixelCity) return 2;
     if (SGAeroMode()) return MIN(16, height/2);
+    if (SGCurrentVisualMode()) return SGRModeSurfaceRadius(SGRModeBar, height);
     return sg_capsule || (SGBelowiOS26() && sg_inline) ? height / 2 : MIN(kCardRadius, height / 2);
 }
 
@@ -350,24 +350,12 @@ static void roundView(UIView *view, CGFloat radius) {
     view.layer.cornerCurve = kCACornerCurveContinuous;
 }
 
-// A rounded square cover's corners in the iPad capsule: standing `inset` in from the capsule's ends of `radius`, a corner
-// of r stays inside their curve while √2·(radius − inset − r) + r ≤ radius. The iPad's 60 pt cover in its 76 pt capsule
-// needs 11 pt; the phone's card's corner leaves room for kArtworkSquareRadius.
-static CGFloat capsuleSquareRadius(CGFloat radius, CGFloat inset) {
-    return MAX(kArtworkSquareRadius, ceil((M_SQRT2 * (radius - inset) - radius) / (M_SQRT2 - 1)));
-}
-
 // The cover's corners for the Player page's Artwork shape (SGRKeyBarArtworkShape), on a card `cardHeight` high.
 static CGFloat artworkRadius(CGFloat width, CGFloat cardHeight) {
-    if (SGCurrentVisualMode() == SGModePixelCity) return 2;
-    if (SGCurrentVisualMode() == SGModeBubbles) return width / 2;
-    if (SGAeroMode()) return MIN(8, width * 0.2);
-    if (SGCurrentVisualMode() != SGModeNormal) {
-        CGFloat radius = SGRModeCoverRadius(width);
-        return sg_capsule ? MAX(radius, capsuleSquareRadius(cardHeight / 2, (cardHeight - width) / 2)) : radius;
-    }
+    SGVisualMode mode = SGCurrentVisualMode();
+    if (mode != SGModeNormal) return SGRModeMiniCoverRadiusFor(mode, width, cardHeight);
     if (SGInt(SGRKeyBarArtworkShape, SGRFocus() ? SGRBarArtworkShapeRoundedSquare : SGRBarArtworkShapeCircle) != SGRBarArtworkShapeRoundedSquare) return width / 2;
-    return sg_capsule ? capsuleSquareRadius(cardHeight / 2, (cardHeight - width) / 2) : kArtworkSquareRadius;
+    return sg_capsule ? MAX(kArtworkSquareRadius, SGRMiniCoverFitRadius(cardHeight / 2, (cardHeight - width) / 2)) : kArtworkSquareRadius;
 }
 
 // A music video can play in the cover's place in a view that is not square (Eevee issue #193), which the square cover
@@ -433,7 +421,7 @@ static void unmaskVideoCover(UIView *video) {
     if (mask && video.layer.mask == mask) video.layer.mask = nil;
 }
 
-static void restyleCardContent(UIView *card) {
+static void restyleCardContent(UIView *card, CGFloat visibleHeight) {
     // The video is looked for again on every pass, and only while there is no square cover.
     __block UIView *shownArtwork = nil;
     __block BOOL squareCover = NO;
@@ -441,24 +429,35 @@ static void restyleCardContent(UIView *card) {
         CGSize size = v.bounds.size;
         // 40 pt on the phone's card, 60 pt on the iPad's capsule (the iPad's bar, 9.1.90).
         BOOL square = size.width >= 36 && size.width <= (sg_capsule ? kCapsuleArtworkMax : kCardArtworkMax) && fabs(size.width - size.height) < 1;
-        if (!square || v.layer.cornerRadius <= 0) return NO;
+        if (!square || isTextOrControl(v)) return NO;
+        // Some album images arrive with no corner styling. Only admit an
+        // unrounded image at the artwork end, never a transport glyph.
+        if (v.layer.cornerRadius <= 0) {
+            if (!SGCurrentVisualMode() || ![v isKindOfClass:UIImageView.class]) return NO;
+            CGRect box = [v convertRect:v.bounds toView:card];
+            BOOL rtl = card.effectiveUserInterfaceLayoutDirection == UIUserInterfaceLayoutDirectionRightToLeft;
+            CGFloat leading = rtl ? CGRectGetMaxX(card.bounds) - CGRectGetMaxX(box) : CGRectGetMinX(box) - CGRectGetMinX(card.bounds);
+            if (leading >= card.bounds.size.width / 3 || touchesTextOrControl(v, card)) return NO;
+        }
         // A hidden cover is still shaped for when it shows again, but only a shown one is the cover the bar shows.
         BOOL shown = SGShownUnder(v, card);
         if (shown) squareCover = YES;
         // The shape asked for is there already: nothing to change, as on every layout after the first.
-        CGFloat radius = artworkRadius(size.width, card.bounds.size.height);
-        if (v.layer.cornerRadius == radius) {
+        CGFloat radius = artworkRadius(size.width, visibleHeight);
+        CALayerCornerCurve curve = radius >= size.width / 2 ? kCACornerCurveCircular : kCACornerCurveContinuous;
+        if (v.layer.cornerRadius == radius && v.clipsToBounds && v.layer.cornerCurve == curve) {
             if (!shownArtwork && shown) shownArtwork = v;
             return NO;
         }
         // Round already, and not by this file: Spotify's own round cover is left as it is.
-        if (!objc_getAssociatedObject(v, &kRoundedKey) && v.layer.cornerRadius >= size.width / 2) {
+        if (radius < size.width / 2 && !objc_getAssociatedObject(v, &kRoundedKey) && v.layer.cornerRadius >= size.width / 2) {
             if (!shownArtwork && shown) shownArtwork = v;
             return NO;
         }
         UIView *outer = v;
         for (UIView *u = v; u && u != card && CGSizeEqualToSize(u.bounds.size, size); u = u.superview) {
-            if (u.layer.cornerRadius != radius) roundView(u, radius);
+            if (u.layer.cornerRadius != radius) u.layer.cornerRadius = radius;
+            if (u.layer.cornerCurve != curve) u.layer.cornerCurve = curve;
             if (!u.clipsToBounds) u.clipsToBounds = YES;
             if (!objc_getAssociatedObject(u, &kRoundedKey)) objc_setAssociatedObject(u, &kRoundedKey, @YES, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
             outer = u;
@@ -469,11 +468,19 @@ static void restyleCardContent(UIView *card) {
     // A single fine keyline separates a dark sleeve from the glass. Keep Spotify's own borders and
     // video masks intact, and edge only the outer wrapper when the cover has nested image views.
     if (shownArtwork && objc_getAssociatedObject(shownArtwork, &kRoundedKey) && !shownArtwork.layer.borderWidth) {
-        shownArtwork.layer.borderColor = [UIColor colorWithWhite:1 alpha:0.22].CGColor;
+        UIColor *edge = SGCurrentVisualMode() == SGModeBubbles ? [UIColor colorWithRed:.72 green:.94 blue:1 alpha:.58] :
+            [UIColor colorWithWhite:1 alpha:.22];
+        shownArtwork.layer.borderColor = edge.CGColor;
         shownArtwork.layer.borderWidth = 1 / MAX(1, shownArtwork.traitCollection.displayScale);
     }
     SGRAnimatedCovers *arbiter = SGRExtraCovers();
     UIView *video = squareCover ? nil : videoCoverIn(card);
+    if (SGCurrentVisualMode() == SGModeTokyoStereo) {
+        if (sg_cardArtwork != shownArtwork) SGRModeRemoveReflection(sg_cardArtwork);
+        if (shownArtwork && objc_getAssociatedObject(shownArtwork, &kRoundedKey) &&
+            ![arbiter hasOtherVideo:shownArtwork.layer]) SGRModeFinishCover(shownArtwork);
+        else SGRModeRemoveReflection(shownArtwork);
+    }
     __weak UIView *weakCard = card;
     if (shownArtwork || sg_cardArtwork == sg_videoCover || ![sg_cardArtwork isDescendantOfView:card]) sg_cardArtwork = shownArtwork;
     [arbiter barCard:card shape:shownArtwork admission:^BOOL {
@@ -482,7 +489,7 @@ static void restyleCardContent(UIView *card) {
     if (sg_videoCover && sg_videoCover != video) unmaskVideoCover(sg_videoCover);
     sg_videoCover = video;
     if (video) {
-        maskVideoCover(video, card.bounds.size.height);
+        maskVideoCover(video, visibleHeight);
         sg_cardArtwork = video;
     }
 }
@@ -1035,8 +1042,11 @@ static void showPlayerOptions(void) {
     SPTPlayerState *state = SGPlayerState();
     SPTPlayerOptions *options = state.options;
     BOOL shuffling = options.shufflingContext, track = options.repeatingTrack, context = options.repeatingContext;
+    // Shuffle and repeat sit directly on the dark housing, outside the selection key.
+    SGVisualMode mode = SGCurrentVisualMode();
     UIColor *lit = SGRThemeEnabled() ? SGRBarSelectedInk() : SGRAccentColor() ?: SGColorRGB(SGRAccentRGB());
-    if (SGCurrentVisualMode() && SGRThemeEnabled()) lit = SGRThemeForPage(nil).accent;
+    if (mode && !SGModeCinema(mode) && SGRThemeEnabled())
+        lit = mode == SGModeLunaXP ? SGColorRGB(0xC1FF88) : SGRThemeForPage(nil).accent;
     BOOL playable = state.track != nil;
     NSString *on = SGL(@"common.on", @"On"), *off = SGL(@"common.off", @"Off");
     UIColor *shuffleTint = shuffling ? lit : SGRBarTextInk(NO), *repeatTint = track || context ? lit : SGRBarTextInk(NO);
@@ -1553,9 +1563,8 @@ static char kUnitLayers;
 // Capped at Large, so a bar made at one text size and shown at another needs them made again.
 static UIFont *barFont(UIFontTextStyle style, UIFontWeight weight, NSString *family) {
     UIFont *font = SGCategoryCappedFont(style, weight, UIContentSizeCategoryLarge);
-    if (SGCurrentVisualMode() == SGModePixelCity && !family.length)
-        return [UIFont monospacedSystemFontOfSize:font.pointSize weight:weight];
-    if (!family.length) return font;
+    if (!family.length && SGCurrentVisualMode() == SGModeTokyoStereo && SGInt(SGKeyAppFont, -1) != -1) return font;
+    if (!family.length) return SGModeCinema(SGCurrentVisualMode()) ? font : SGRModeLabelFont(font, weight);
     UIFontDescriptor *descriptor = [UIFontDescriptor fontDescriptorWithFontAttributes:@{
         UIFontDescriptorFamilyAttribute: family,
         UIFontDescriptorTraitsAttribute: @{UIFontWeightTrait: @(weight)},
@@ -2087,9 +2096,8 @@ static void styleNowPlayingBar(UIViewController *container) {
     placeCapsuleButtons(bar, layout, capsule);
     if (SGCurrentVisualMode()) {
         layout.buttons.tintColor = SGRBarTextInk(NO);
-        layout.play.tintColor = UIColor.whiteColor;
-        if (SGCurrentVisualMode() != SGModeBubbles && SGCurrentVisualMode() != SGModePixelCity)
-            SGRModeControl(layout.play, SGRModePlay, 36);
+        layout.play.tintColor = SGRModeMiniInk(SGCurrentVisualMode());
+        SGRModeControl(layout.play, SGRModeMiniPlay, 36);
     }
     CGFloat trim = placeInline(container, layout, strip);
 
@@ -2121,11 +2129,11 @@ static void styleNowPlayingBar(UIViewController *container) {
     // instead of shifting its fill out of a clipping two-point container.
     if (!legacy && (duration.bounds.size.height <= 3 || !duration.subviews.count ||
                     duration.subviews.firstObject.bounds.size.height > 4)) duration = nil;
-    BOOL roundCard = (capsule || compact) && !SGAeroMode() && SGCurrentVisualMode() != SGModePixelCity;
     CGFloat radius = cardRadius(frame.size.height);
+    BOOL roundCard = (capsule || compact) && radius >= frame.size.height / 2;
     if (card) {
         roundView(card, radius);
-        restyleCardContent(card);
+        restyleCardContent(card, frame.size.height);
         if (compact) card.layer.cornerCurve = kCACornerCurveCircular;
         if (duration) sg_progress = nil;
         else placeUnnamedProgress(card, marker, trim);

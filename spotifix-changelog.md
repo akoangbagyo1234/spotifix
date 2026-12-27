@@ -5,6 +5,29 @@ shows in the app (`scripts/whats-new.sh`, run by `tweak/Makefile`): a `## <versi
 `### Fixes` or `### Performance` over one `* ` line for each change. A version with no section here has no What's new
 row. Retrine's own releases are in `CHANGELOG.md`, which the app does not show.
 
+## 1.5.2 (2026-12-27)
+
+### Features
+
+* Choose from 19 new visual modes, including Luna XP and Tokyo Stereo. Adjust the wallpaper strength for each mode, or set it to 0% to keep just the controls.
+* All 20 Cinema modes pair the mini player and tab bar with subtle, music-responsive lighting. Six player scenes include silent offline video loops. In Wildfire, choose Fire → Close-up for a closer view.
+* Choose Compact in the redesigned player to see the current lyric above the progress bar, even with animated artwork. Tap the line to open lyrics.
+* Choose Italiano in Language or let Spotifix follow your iPhone’s language.
+* Spotifix is becoming Elision over the next few updates. Your settings and backups stay the same.
+
+### Fixes
+
+* Playlist and album Play buttons now match the active mode. Mix titles, artwork crops, playback controls and lyrics are easier to read across light and dark backgrounds.
+* In every build, AutoMix now goes straight from Match tempo to Your transitions. Saved transitions and DJ’s Show on player switch still work.
+* Lock Screen settings explain why artwork stays still on iOS versions before 26.
+* Spotifix no longer includes the in-app WireGuard and proxy module. Any routing rules you set there no longer apply.
+
+### Performance
+
+* Playlist pages keep the cover and track thumbnails without loading a second wallpaper behind them.
+* Opening the player does less work and keeps the cover on a consistent path during taps and drags. Fluid backgrounds and visualizers space frames more evenly.
+* Playback skips the old AutoMix previews and their background work. Tilt effects stop reading motion sensors when Reduce Motion is on.
+
 ## 1.5.1 (2026-12-24)
 
 ### Performance

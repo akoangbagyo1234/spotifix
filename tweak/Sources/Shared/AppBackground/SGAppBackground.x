@@ -3,6 +3,7 @@
 #import "SGAppBackgroundView.h"
 #import "Shared/Player/SGPlayingArtwork.h"
 #import "Core/SGCore.h"
+#import "Core/SGVisualMode.h"
 #import "Core/SGTopController.h"
 
 CGColorRef (*SGBackgroundPaint)(CALayer *, CGColorRef);
@@ -10,6 +11,7 @@ static NSMapTable<UIView *, SGAppBackgroundView *> *hosts;
 static NSMapTable<UIView *, id> *fills;
 static NSHashTable<UIView *> *decorations;
 static BOOL updating;
+static BOOL solid;
 static char drawerBackgroundKey;
 
 @interface SGBackgroundSizing : NSObject
@@ -62,6 +64,9 @@ static BOOL excluded(UIView *view) {
         [identifier isEqual:@"SearchToolBar.Header"] || [identifier hasPrefix:@"NPV"]) return YES;
     UIResponder *owner = view.nextResponder;
     if (![owner isKindOfClass:UIViewController.class]) return NO;
+    // Keep the playlist's cover and its own color field. Stop at the page
+    // boundary before installing a picture, clearing rows or hiding the field.
+    if (!solid && SGBackgroundPlaylistOwner(owner)) return YES;
     if ([owner isKindOfClass:objc_lookUpClass("SGPage")] || [owner isKindOfClass:UIAlertController.class] ||
         [owner isKindOfClass:objc_lookUpClass("_TtC18Search_FeatureImpl20HeaderViewController")]) return YES;
     Class cls = owner.class;
@@ -122,7 +127,7 @@ static CGColorRef repaint(CALayer *layer, CGColorRef color) {
     if (updating) return color;
     UIView *view = (id)layer.delegate;
     if (![view isKindOfClass:UIView.class] || view.layer != layer) return color;
-    if (candidate(view, color) && participating(view) && readyToClear(view)) {
+    if (hosts.count && candidate(view, color) && participating(view) && readyToClear(view)) {
         [fills setObject:(__bridge id)color forKey:view];
         return NULL;
     }
@@ -185,6 +190,26 @@ SGAppBackgroundView *SGBackgroundForRoot(UIView *root) {
     return [hosts objectForKey:root];
 }
 
+CALayer *SGBackgroundSceneIn(UIView *container) {
+    UIWindow *window = container.window;
+    if (!window || SGBackgroundEffectiveMode() != SGBackgroundScene) return nil;
+    // The previous page can remain mounted behind a horizontal push.
+    SGAppBackgroundView *page = nil;
+    CGFloat largest = 0;
+    for (SGAppBackgroundView *host in hosts.objectEnumerator) {
+        if (host.window != window) continue;
+        BOOL hidden = NO;
+        for (UIView *v = host; v && v != window; v = v.superview)
+            if (v.hidden || v.alpha <= .01) { hidden = YES; break; }
+        if (hidden) continue;
+        CGRect visible = CGRectIntersection(container.bounds, [host convertRect:host.bounds toView:container]);
+        if (CGRectIsEmpty(visible)) continue;
+        CGFloat area = visible.size.width * visible.size.height;
+        if (area > largest) { largest = area; page = host; }
+    }
+    return [page sceneIn:container];
+}
+
 void SGBackgroundRefreshRoot(UIView *root) {
     [[hosts objectForKey:root] refresh:objc_getAssociatedObject(root, SGBackgroundCanvasKey()) ?: SGPageColors];
 }
@@ -196,10 +221,12 @@ static BOOL canHost(UIView *view, NSString *page) {
 
 static void scan(UIView *view, BOOL inside) {
     if (excluded(view)) return;
-    if (!inside && canHost(view, SGBrowsingPage(view))) {
+    NSString *page = inside ? nil : SGBrowsingPage(view);
+    if (canHost(view, page)) {
         inside = YES;
         if (![hosts objectForKey:view]) {
             SGAppBackgroundView *back = [[SGAppBackgroundView alloc] initWithFrame:view.bounds];
+            back.protectsRows = ![page isEqual:@"home"];
             [hosts setObject:back forKey:view];
             if ([view isKindOfClass:UICollectionView.class]) {
                 UICollectionView *list = (id)view;
@@ -235,7 +262,7 @@ static void moved(UIView *view) {
             }
             if (allowed) scan(view, NO);
             else if (participating(view.superview)) scan(view, YES);
-        } else if ((decoration(view) || candidate(view, view.layer.backgroundColor)) && participating(view.superview)) bind(view);
+        } else if (hosts.count && (decoration(view) || candidate(view, view.layer.backgroundColor)) && participating(view.superview)) bind(view);
     }
     updating = NO;
 }
@@ -268,6 +295,13 @@ static void reconcile(void) {
         if (SGBackgroundPaint) stop();
         return;
     }
+    // Only a switch to or from an explicit solid color changes which pages
+    // participate. A playlist can stay mounted while settings are open.
+    BOOL wasSolid = solid;
+    solid = mode == SGBackgroundSolid;
+    if (SGBackgroundPaint && solid != wasSolid && SGFirstView(SGAppWindow(), ^BOOL(UIView *view) {
+        return SGBackgroundPlaylistOwner(view.nextResponder);
+    })) stop();
     if (SGBackgroundPaint) { refreshAll(); return; }
     if (!hosts) {
         hosts = [NSMapTable weakToStrongObjectsMapTable];
@@ -297,6 +331,9 @@ static void reconcile(void) {
         }];
         for (NSString *name in @[SGAppBackgroundChanged, SGPageThemeDidChange])
             [center addObserverForName:name object:nil queue:nil usingBlock:^(NSNotification *note) { reconcile(); }];
+        [center addObserverForName:SGModeStrengthDidChange object:nil queue:nil usingBlock:^(NSNotification *note) {
+            if (SGBackgroundEffectiveMode() == SGBackgroundScene) refreshAll();
+        }];
         [center addObserverForName:SGCurrentArtworkDidChange object:nil queue:nil usingBlock:^(NSNotification *note) {
             if (SGBackgroundEffectiveMode() == SGBackgroundArtwork) refreshAll();
         }];

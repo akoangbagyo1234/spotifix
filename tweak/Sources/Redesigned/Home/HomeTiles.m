@@ -10,6 +10,7 @@
 #import "Redesigned/Kit/SGRKit.h"
 #import "Home.h"
 #import "HomeArtwork.h"
+#import "HomeCinema.h"
 #import "Redesigned/Kit/SGRModeFinish.h"
 #import "Redesigned/Kit/SGRFocus.h"
 #import "Redesigned/Theme/SGRTheme.h"
@@ -37,16 +38,13 @@ static BOOL isPosterTile(UIView *tile) {
     return SGRHomeShowcase() && tile.bounds.size.height >= 90 && tile.bounds.size.width >= 60;
 }
 
-static BOOL solidShortcuts(void) {
-    return UIAccessibilityIsReduceTransparencyEnabled() || UIAccessibilityDarkerSystemColorsEnabled();
-}
-
 static UIColor *surfaceColor(UIColor *color, BOOL poster) {
+    if (SGRHomeCinema() && SGRHomeShortcutGlass()) return SGRHomeCinemaFill();
     UIColor *card = poster ? nil : SGRBackgroundCard(@"home");
     if (card) return card;
     color = color ?: untinted();
     if (!SGRHomeShortcutGlass()) return SGRFocus() ? [color colorWithAlphaComponent:0.60] : color;
-    if (solidShortcuts()) return [color colorWithAlphaComponent:1];
+    if (SGRHomeSolidGlass()) return [color colorWithAlphaComponent:1];
     if (SGRGallery()) return [color colorWithAlphaComponent:0.34];
     return [color colorWithAlphaComponent:poster ? 0.64 : (SGRFocus() ? 0.54 : 0.60)];
 }
@@ -86,7 +84,7 @@ static SGRTileParts partsOf(UIView *tile) {
 
 - (instancetype)initWithFrame:(CGRect)frame {
     if (!(self = [super initWithFrame:frame])) return nil;
-    self.layer.cornerRadius = SGCurrentVisualMode() == SGModePixelCity || SGAeroMode() ? 2 : SGRHomeTileRadius;
+    self.layer.cornerRadius = SGRHomeCinema() ? SGRHomeTileRadius : SGRModeTileRadius(SGRHomeTileRadius);
     self.layer.cornerCurve = kCACornerCurveContinuous;
     NSNotificationCenter *center = NSNotificationCenter.defaultCenter;
     [center addObserver:self selector:@selector(refreshLight:) name:UIAccessibilityReduceTransparencyStatusDidChangeNotification object:nil];
@@ -109,10 +107,17 @@ static SGRTileParts partsOf(UIView *tile) {
     CAGradientLayer *light = (CAGradientLayer *)self.layer;
     light.startPoint = CGPointMake(0.5, 0);
     light.endPoint = CGPointMake(0.5, 1);
-    if (solidShortcuts()) {
+    if (SGRHomeSolidGlass() || SGRHomeCinema()) {
         light.colors = nil;
         light.locations = nil;
         light.borderWidth = 0;
+    } else if (SGCurrentVisualMode() == SGModeLunaXP && !_poster) {
+        light.colors = @[(id)[UIColor colorWithWhite:1 alpha:0.96].CGColor,
+                         (id)[UIColor colorWithWhite:1 alpha:0.32].CGColor,
+                         (id)[UIColor colorWithRed:0.714 green:0.816 blue:0.980 alpha:0.52].CGColor];
+        light.locations = @[@0, @0.15, @1];
+        light.borderWidth = 1;
+        light.borderColor = [UIColor colorWithRed:0.412 green:0.588 blue:0.792 alpha:1].CGColor;
     } else if (SGRGallery()) {
         // A quiet edge on the shortcuts leaves the large sleeve as the source of colour.
         light.colors = @[(id)[UIColor colorWithWhite:1 alpha:0.044].CGColor,
@@ -195,9 +200,11 @@ static void inset(UIView *square) {
     if (!CGAffineTransformEqualToTransform(square.transform, shrink)) square.transform = shrink;
     CALayer *layer = square.layer;
     // The radius is drawn scaled with the square.
-    CGFloat radius = (SGRHomeShortcutGlass() ? SGRHomeTileRadius - kInset : kCoverRadiusBefore) / scale;
-    if (!SGCurrentVisualMode()) {
-        if (layer.cornerRadius != radius) layer.cornerRadius = radius;
+    BOOL cinema = SGRHomeCinema();
+    if (!SGCurrentVisualMode() || (cinema && layer.cornerRadius < side / 2 - .5)) {
+        CGFloat radius = cinema ? SGRCinemaCoverRadius(side * scale) :
+            (SGRHomeShortcutGlass() ? SGRHomeTileRadius - kInset : kCoverRadiusBefore);
+        if (layer.cornerRadius != radius / scale) layer.cornerRadius = radius / scale;
         if (layer.cornerCurve != kCACornerCurveContinuous) layer.cornerCurve = kCACornerCurveContinuous;
     }
     if (!layer.masksToBounds) layer.masksToBounds = YES;
@@ -283,6 +290,7 @@ void SGRHomeUnstyleTile(UIView *button) {
     UIView *surface = objc_getAssociatedObject(button, &kSurfaceKey);
     UILabel *mine = objc_getAssociatedObject(button, &kMineKey);
     if (!surface && !mine && !objc_getAssociatedObject(button, &kOwnershipKey)) return;
+    if (SGRHomeCinema()) SGRHomeCinemaClear(button);
     UIView *square = partsOf(button).square;
     setArtworkVisible(square, NO);
     SGRModeRemoveReflection(square);
@@ -383,7 +391,10 @@ static void poster(UIView *tile, SGRTileParts parts, UIView *surface, UIImage *a
     if (image.superview != surface) [surface addSubview:image];
     if (image.image != artwork) image.image = artwork;
     if (!CGRectEqualToRect(image.frame, art)) image.frame = art;
-    SGRModeFinishCover(image);
+    if (SGRHomeCinema()) {
+        CGFloat radius = SGRCinemaCoverRadius(art.size.width);
+        if (image.layer.cornerRadius != radius) image.layer.cornerRadius = radius;
+    } else SGRModeFinishCover(image);
     [image placePlaybackInTile:tile];
     if (parts.square.alpha != 0) parts.square.alpha = 0;
     UILabel *source = (UILabel *)SGRFindByIdentifier(tile, @"Shortcut.Card.Home.Content.title-internal", &kTitleKey);
@@ -417,9 +428,14 @@ static void refreshParts(UIView *tile, SGRTileParts parts) {
     UIImageView *cover = parts.cover;
     UIView *square = parts.square;
     BOOL tall = isPosterTile(tile);
-    if (!cover || !square || square == tile) return;
+    BOOL cinema = SGRHomeCinema();
+    if (!cover || !square || square == tile) {
+        if (cinema) SGRHomeCinemaClear(tile);
+        return;
+    }
     if (!tall && (square.bounds.size.width < 20 || tile.bounds.size.width <= square.bounds.size.width)) {
-        if (CGRectIsEmpty(square.bounds)) SGRModeFinishCover(square);
+        if (cinema) SGRHomeCinemaClear(tile);
+        else if (CGRectIsEmpty(square.bounds)) SGRModeFinishCover(square);
         return;
     }
     UIView *surface = surfaceIn(tile, parts.fill);
@@ -429,13 +445,25 @@ static void refreshParts(UIView *tile, SGRTileParts parts) {
         poster(tile, parts, surface, image);
     } else {
         inset(square);
-        SGRModeFinishCover(square);
+        if (!cinema) SGRModeFinishCover(square);
         if (SGRHomeShortcutGlass()) retitle(tile, square);
     }
 
+    BOOL sceneGlass = cinema && SGRHomeShortcutGlass();
+    if (sceneGlass) {
+        SGRHomeCinemaPanel(tile, surface, SGRHomeTileRadius, nil);
+        if (!SGRThemeStyle) {
+            surface.backgroundColor = SGRHomeCinemaFill();
+            return;
+        }
+    } else if (cinema) {
+        SGRHomeCinemaClear(tile);
+    }
     if (SGRThemeStyle) {
         SGRThemePalette *palette = SGRThemeForPage(@"home");
-        SGRThemeStyle(surface, nil, tall ? palette.card : (SGRBackgroundCard(@"home") ?: palette.card));
+        UIColor *fill = sceneGlass ? SGRHomeCinemaFill() :
+            (tall ? palette.card : (SGRBackgroundCard(@"home") ?: palette.card));
+        SGRThemeStyle(surface, nil, fill);
         UILabel *title = objc_getAssociatedObject(tile, &kMineKey);
         if (title) SGRThemeStyle(title, palette.primary, nil);
         objc_setAssociatedObject(tile, &kShownKey, nil, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
@@ -486,6 +514,7 @@ void SGRHomeStyleTile(UIView *tile) {
         cover = parts.cover;
     }
     if (!cover) {
+        if (SGRHomeCinema()) SGRHomeCinemaClear(tile);
         SGRHomeProbeEnd(SGRHomeProbeTiles, began);
         return;
     }
