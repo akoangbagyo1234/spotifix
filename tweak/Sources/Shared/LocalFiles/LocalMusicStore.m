@@ -1,4 +1,4 @@
-#import <AVFoundation/AVFoundation.h>
+#import "LocalImportReviewMetadata.inc"
 #import "LocalMusicStore.h"
 #import "LocalAudioImport.h"
 #import "LocalFiles.h"
@@ -18,48 +18,6 @@ static NSString *metadataIdentity(NSDictionary *tags) {
     }
     [parts addObject:[tags[@"seconds"] ?: @0 stringValue]];
     return [@"spotify:local:" stringByAppendingString:[parts componentsJoinedByString:@":"]];
-}
-
-static NSDictionary *readFile(NSURL *url) {
-    AVURLAsset *asset = [AVURLAsset URLAssetWithURL:url options:nil];
-    NSMutableDictionary *tags = [NSMutableDictionary dictionary];
-    NSString *artFormat;
-    NSNumber *artItem;
-    for (NSString *format in asset.availableMetadataFormats) {
-        NSArray<AVMetadataItem *> *items = [asset metadataForFormat:format];
-        for (NSUInteger index = 0; index < items.count; ++index) {
-            AVMetadataItem *item = items[index];
-            NSString *common = item.commonKey;
-            NSString *identifier = item.identifier;
-            NSString *field;
-            if ([common isEqual:AVMetadataCommonKeyTitle]) field = @"title";
-            else if ([common isEqual:AVMetadataCommonKeyArtist]) field = @"artist";
-            else if ([common isEqual:AVMetadataCommonKeyAlbumName]) field = @"album";
-            else if ([identifier isEqual:AVMetadataIdentifierID3MetadataBand] ||
-                     [identifier isEqual:AVMetadataIdentifieriTunesMetadataAlbumArtist]) field = @"albumArtist";
-            else if ([identifier isEqual:AVMetadataIdentifierID3MetadataPartOfASet]) field = @"disc";
-            else if ([identifier isEqual:AVMetadataIdentifierID3MetadataTrackNumber]) field = @"track";
-            if (field && item.stringValue.length) tags[field] = item.stringValue;
-            if ([common isEqual:AVMetadataCommonKeyArtwork] && !artFormat) {
-                artFormat = format;
-                artItem = @(index);
-            }
-            // MP4 trkn/disk store big-endian 16-bit ordinal and total after two reserved bytes.
-            if ([identifier isEqual:AVMetadataIdentifieriTunesMetadataTrackNumber] ||
-                [identifier isEqual:AVMetadataIdentifieriTunesMetadataDiscNumber]) {
-                NSData *data = item.dataValue;
-                if (data.length >= 4) {
-                    const uint8_t *bytes = data.bytes;
-                    tags[[identifier isEqual:AVMetadataIdentifieriTunesMetadataTrackNumber] ? @"track" : @"disc"] = @((bytes[2] << 8) | bytes[3]);
-                }
-            }
-        }
-    }
-    double seconds = CMTimeGetSeconds(asset.duration);
-    if (isfinite(seconds) && seconds >= 0) tags[@"seconds"] = @((long long)seconds);
-    NSMutableDictionary *result = [@{@"tags": tags} mutableCopy];
-    if (artFormat) { result[@"artFormat"] = artFormat; result[@"artItem"] = artItem; }
-    return result;
 }
 
 @implementation SGLocalMusicStore {
@@ -97,8 +55,8 @@ static NSDictionary *readFile(NSURL *url) {
     dispatch_async(_queue, ^{
         NSURL *folder = SGLocalAudioFolder();
         NSArray *names = SGLocalAudioImportedNames(folder, NSUserDefaults.standardUserDefaults);
-        NSMutableDictionary *identities = [NSMutableDictionary dictionary];
-        NSMutableArray *songs = [NSMutableArray array];
+        NSDictionary *mappings = names.count ? SGLocalMusicPlaybackMappings() : nil;
+        NSMutableArray *songs = [NSMutableArray arrayWithCapacity:names.count];
         for (NSString *name in names) {
             @autoreleasepool {
                 NSURL *url = [folder URLByAppendingPathComponent:name];
@@ -107,21 +65,38 @@ static NSDictionary *readFile(NSURL *url) {
                 if (!entry) continue;
                 NSDictionary *file = entry[@"metadata"];
                 NSMutableDictionary *tags = [file[@"tags"] mutableCopy];
-                if (![tags[@"title"] length]) tags[@"title"] = name.lastPathComponent.stringByDeletingPathExtension;
-                NSString *assignedURI = SGLocalMusicVerifiedURI(name, entry[@"identity"]);
-                NSString *uri = assignedURI ?: metadataIdentity(tags);
+                NSString *assignedURI = SGLocalMusicVerifiedURI(mappings, name, entry[@"identity"]);
+                // A listener can edit an import from All Songs before Spotify first sees it.
+                // Keep that edit addressable if Spotify later supplies a different title or duration.
+                NSString *uri = assignedURI;
                 NSDictionary *edit = SGLocalFileEditFor(uri);
+                if (!edit) {
+                    NSMutableDictionary *original = [tags mutableCopy];
+                    if (![original[@"title"] length]) original[@"title"] = name.lastPathComponent.stringByDeletingPathExtension;
+                    NSString *localURI = metadataIdentity(original);
+                    edit = SGLocalFileEditFor(localURI);
+                    if (edit || !uri) uri = localURI;
+                }
+                // Spotify can supply names for formats AVFoundation only partially reads.
+                // Only an assignment verified against the current file can fill these gaps.
+                NSDictionary *assigned = SGLocalFileTags(assignedURI);
+                for (NSString *field in @[@"title", @"artist", @"album"])
+                    if (![tags[field] length] && [assigned[field] length]) tags[field] = assigned[field];
+                if (![tags[@"title"] length]) tags[@"title"] = name.lastPathComponent.stringByDeletingPathExtension;
                 SGLocalMusicArtworkReference *artwork;
                 NSString *coverPath = SGLocalFileCoverPath(edit);
                 if (coverPath) {
                     NSURL *coverURL = [NSURL fileURLWithPath:coverPath];
                     NSArray *identity = SGLocalMusicFileIdentity(coverURL);
                     if (identity) artwork = [[SGLocalMusicArtworkReference alloc] initWithURL:coverURL identity:identity format:nil item:0 edited:YES];
-                } else if (file[@"artFormat"]) {
+                }
+                if (!artwork && file[@"picture"]) {
+                    artwork = [[SGLocalMusicArtworkReference alloc] initWithURL:url identity:entry[@"identity"]
+                        pictureRange:[file[@"picture"] rangeValue]];
+                } else if (!artwork && file[@"artFormat"]) {
                     artwork = [[SGLocalMusicArtworkReference alloc] initWithURL:url identity:entry[@"identity"]
                         format:file[@"artFormat"] item:[file[@"artItem"] unsignedIntegerValue] edited:NO];
                 }
-                identities[name] = entry[@"identity"];
                 SGLocalMusicSong *song = [[SGLocalMusicSong alloc] initWithName:name metadataURI:uri tags:tags edit:edit artwork:artwork];
                 song.playbackURI = assignedURI;
                 song.fileIdentity = entry[@"identity"];
@@ -129,11 +104,13 @@ static NSDictionary *readFile(NSURL *url) {
             }
         }
         [self->_cache retainNames:names];
-        NSMutableArray *current = [NSMutableArray array];
+        NSMutableArray *current = [NSMutableArray arrayWithCapacity:songs.count];
         for (SGLocalMusicSong *song in songs) {
-            if ([identities[song.name] isEqual:SGLocalMusicFileIdentity([folder URLByAppendingPathComponent:song.name])])
-                [current addObject:song];
-            else [self->_cache invalidateName:song.name];
+            @autoreleasepool {
+                if ([song.fileIdentity isEqual:SGLocalMusicFileIdentity([folder URLByAppendingPathComponent:song.name])])
+                    [current addObject:song];
+                else [self->_cache invalidateName:song.name];
+            }
         }
         SGLocalMusicIndex *index = [[SGLocalMusicIndex alloc] initWithSongs:current];
         dispatch_async(dispatch_get_main_queue(), ^{

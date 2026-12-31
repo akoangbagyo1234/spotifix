@@ -74,6 +74,8 @@ static SGHarnessPlayer *sg_player;
 id SGPlayer(void) { return sg_player; }
 
 #import "Core/SGCore.h"
+#import "Core/SGActionMotion.h"
+#import "Core/SGVisualMode.h"
 #import "Shared/Lyrics/Lyrics.h"
 #import "Shared/LyricsTranslation/LyricsTranslation.h"
 
@@ -93,9 +95,11 @@ id SGPlayer(void) { return sg_player; }
 __attribute__((constructor(101))) static void sgr_harnessTitleSettings(void) {
     [NSUserDefaults.standardUserDefaults removeObjectForKey:SGKeyLyricsSimplifyTitles];
     [NSUserDefaults.standardUserDefaults removeObjectForKey:SGKeyLyricsTranslateTitles];
+    if (getenv("HARNESS_AERO_DAY"))
+        [NSUserDefaults.standardUserDefaults setVolatileDomain:@{SGKeyVisualMode:@(SGModeAeroDay)} forName:NSArgumentDomain];
 }
 
-static BOOL reducedTransparency;
+static BOOL reducedTransparency, increasedContrast;
 static UIImage *playingCover;
 static NSString *coverOwner;
 static NSHashTable *stateObservers;
@@ -111,7 +115,9 @@ UIImage *SGRNowPlayingArtwork(NSString **uri, NSString **identity) {
 }
 
 #define UIAccessibilityIsReduceTransparencyEnabled() reducedTransparency
+#define UIAccessibilityDarkerSystemColorsEnabled() increasedContrast
 #include "NowPlayingBar.gen.m"
+#undef UIAccessibilityDarkerSystemColorsEnabled
 #undef UIAccessibilityIsReduceTransparencyEnabled
 #include "../shared/bar-title-notifications.inc"
 
@@ -716,6 +722,64 @@ static SGRBarNextButton *nextIn(UIStackView *stack) {
     return found;
 }
 
+static void checkPlaybackActions(void) {
+    NSUserDefaults *defaults = NSUserDefaults.standardUserDefaults;
+    id controls = [defaults objectForKey:SGKeyControlHaptics];
+    __typeof__(harnessMotion) original = harnessMotion;
+    harnessMotion = allowMotion;
+    SGSetEnabled(SGKeyControlHaptics, NO);
+    feedback = [NSMutableArray array];
+    UIView *host = [[UIView alloc] initWithFrame:CGRectMake(0, 0, 44, 44)];
+    [[(id)UIApplication.sharedApplication.delegate window].rootViewController.view addSubview:host];
+    __block NSUInteger actions = 0;
+    UIAction *tap = [UIAction actionWithHandler:^(UIAction *sender) { actions++; }];
+    BOOL moves = SGEffectiveMotion() != SGRMotionReduced && UIView.areAnimationsEnabled;
+
+    // The mini player wraps its acting button. A full player with the same identifier already
+    // has a glyph press on that wrapper. Neither tap should turn vibrations back on.
+    host.accessibilityIdentifier = kPlayId;
+    for (NSUInteger i = 0; i < 2; i++) {
+        UIControl *play = [[UIControl alloc] initWithFrame:host.bounds];
+        [host addSubview:play];
+        if (i) objc_setAssociatedObject(host, SGPressFeedbackKey(), @YES, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
+        [play sendAction:tap];
+        HARNESS_CHECK(([play.layer animationForKey:SGActionPulseKey] != nil) == (moves && !i));
+        HARNESS_CHECK(CGAffineTransformIsIdentity(play.transform));
+        [play removeFromSuperview];
+    }
+    HARNESS_CHECK(actions == 2 && !feedback.count);
+    objc_setAssociatedObject(host, SGPressFeedbackKey(), nil, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
+    host.accessibilityIdentifier = nil;
+
+    SGSetEnabled(SGKeyControlHaptics, YES);
+    NSArray *buttons = @[@"SPTNowPlayingPreviousTrackButton", kNextId, kShuffleId, @"Nowplaying-RepeatButton",
+                         @"spotifix.player.heart", @"Components.UI.AddToButton", @"unrelated"];
+    for (NSString *identifier in buttons) {
+        UIControl *button = [[UIControl alloc] initWithFrame:host.bounds];
+        button.accessibilityIdentifier = identifier;
+        [host addSubview:button];
+        harnessMotion = [identifier isEqual:@"Components.UI.AddToButton"] ? reduceMotion : allowMotion;
+        [button sendAction:tap];
+        CAKeyframeAnimation *pulse = (id)[button.layer animationForKey:SGActionPulseKey];
+        if (moves && harnessMotion == allowMotion && ![identifier isEqual:@"unrelated"]) {
+            HARNESS_CHECK(pulse.additive && pulse.values.count >= 3);
+            CGFloat shift = [pulse.values[1] CATransform3DValue].m41;
+            if ([identifier isEqual:kNextId]) HARNESS_CHECK(shift > 0);
+            else if ([identifier isEqual:@"SPTNowPlayingPreviousTrackButton"]) HARNESS_CHECK(shift < 0);
+            else HARNESS_CHECK(shift == 0);
+        } else HARNESS_CHECK(!pulse);
+        [button removeFromSuperview];
+    }
+    HARNESS_CHECK(actions == buttons.count + 2);
+    HARNESS_CHECK(([feedback isEqual:@[@(SGFeedbackSkip), @(SGFeedbackToggle), @(SGFeedbackAdd)]]));
+    [host removeFromSuperview];
+    feedback = nil;
+    harnessMotion = original;
+    [defaults setObject:controls forKey:SGKeyControlHaptics];
+    SGPrefsChanged();
+    puts("PASS playback taps preserve actions, directional motion, full player ownership and independent vibration settings");
+}
+
 // On until switched off: one button after Spotify's buttons, last in the row and as large as play's item, Spotify's
 // buttons left as they were, that asks the player for the next track, hidden in the minimized row with the add button
 // and back with the full card; off again, gone from the row.
@@ -968,7 +1032,70 @@ static void checkListeningBanner(BOOL nested) {
     sg_checks += 10;
 }
 
+@interface HarnessProgressView : UIView
+@property (nonatomic, weak) UIWindow *display;
+@end
+@implementation HarnessProgressView
+- (UIWindow *)window { return _display ?: [super window]; }
+@end
+
+@interface HarnessProgressSlider : UISlider
+@property (nonatomic) NSUInteger measurements;
+@end
+@implementation HarnessProgressSlider
+- (CGRect)trackRectForBounds:(CGRect)bounds {
+    _measurements++;
+    return [super trackRectForBounds:bounds];
+}
+@end
+
+// Keep the model tree detached so its presentation geometry is deterministic.
+static void checkDurationIdle(UIWindow *window) {
+    UIView *root = [[UIView alloc] initWithFrame:CGRectMake(0, 0, 390, 80)];
+    HarnessProgressView *slot = [[HarnessProgressView alloc] initWithFrame:root.bounds];
+    HarnessProgressView *pane = [[HarnessProgressView alloc] initWithFrame:CGRectMake(8, 4, 330, 56)];
+    slot.display = pane.display = window;
+    [root addSubview:slot];
+    [root addSubview:pane];
+    UIView *track = [[UIView alloc] initWithFrame:slot.bounds];
+    HarnessProgressSlider *slider = [[HarnessProgressSlider alloc] initWithFrame:CGRectMake(0, 0, 300, 30)];
+    [track addSubview:slider];
+    [slot addSubview:track];
+    SGRDurationFollower *follower = [SGRDurationFollower new];
+    [follower follow:slot glass:pane];
+    CGPoint target = CGPointMake(200, 36);
+    pane.center = target;
+    [follower follow:slot glass:pane];
+    CADisplayLink *link = follower.link;
+    HARNESS_CHECK(link);
+    NSUInteger measured = slider.measurements;
+    for (int i = 0; i < 30; ++i) {
+        pane.center = CGPointMake(target.x - 30 + i, target.y);
+        [follower tick:link];
+    }
+    HARNESS_CHECK(follower.link && measured == slider.measurements);
+    pane.center = target;
+    [follower tick:link];
+    HARNESS_CHECK(follower.link);
+    [follower tick:link];
+    HARNESS_CHECK(!follower.link && slider.measurements > measured);
+    CGRect line = [root convertRect:[slider trackRectForBounds:slider.bounds] fromView:slider];
+    HARNESS_CHECK(fabs(CGRectGetMidX(line) - target.x) < .001);
+    root.hidden = YES;
+    pane.center = CGPointMake(182, 34);
+    [follower follow:slot glass:pane];
+    HARNESS_CHECK(!follower.link);
+    line = [root convertRect:[slider trackRectForBounds:slider.bounds] fromView:slider];
+    HARNESS_CHECK(fabs(CGRectGetMidX(line) - pane.center.x) < .001);
+    puts("PASS 30 progress samples reuse one measurement and retire after two settled frames");
+}
+
 static void checkDurationTracking(UIWindow *window) {
+    __typeof__(harnessMotion) savedMotion = harnessMotion;
+    harnessMotion = allowMotion;
+    checkDurationIdle(window);
+    UIUserInterfaceSizeClass savedWidth = window.traitCollection.horizontalSizeClass;
+    window.traitOverrides.horizontalSizeClass = UIUserInterfaceSizeClassCompact;
     UIView *host = window.rootViewController.view;
     UIViewController *container = [UIViewController new];
     container.view.frame = CGRectMake(21, 10, 348, 56);
@@ -977,9 +1104,23 @@ static void checkDurationTracking(UIWindow *window) {
     UIView *card = [[UIView alloc] initWithFrame:container.view.bounds];
     card.backgroundColor = UIColor.grayColor;
     [container.view addSubview:card];
-    UIView *duration = [[UIView alloc] initWithFrame:CGRectMake(8, 54, 332, 2)];
+    // Some versions name the clipped progress line itself. Place it under the title
+    // and leave Spotify's partial fill in its own coordinates.
+    UIView *progress = [[UIView alloc] initWithFrame:CGRectMake(8, 54, 332, 2)];
+    progress.accessibilityIdentifier = @"now-playing-bar-duration";
+    progress.clipsToBounds = YES;
+    UIView *fill = [[UIView alloc] initWithFrame:CGRectMake(0, 0, 80, 2)];
+    [progress addSubview:fill];
+    [card addSubview:progress];
+    styleNowPlayingBar(container);
+    HARNESS_CHECK(CGRectEqualToRect(progress.frame, CGRectMake(52, 50, 188, 2)) && progress.layer.cornerRadius == 1);
+    HARNESS_CHECK(CGAffineTransformIsIdentity(fill.transform) && CGRectEqualToRect(fill.frame, CGRectMake(0, 0, 80, 2)));
+    [progress removeFromSuperview];
+
+    // A full-height duration slot instead lets its thin child follow the glass's lower chord.
+    UIView *duration = [[UIView alloc] initWithFrame:card.bounds];
     duration.accessibilityIdentifier = @"now-playing-bar-duration";
-    UIView *line = [[UIView alloc] initWithFrame:duration.bounds];
+    UIView *line = [[UIView alloc] initWithFrame:CGRectMake(8, 54, 332, 2)];
     [duration addSubview:line];
     [card addSubview:duration];
     styleNowPlayingBar(container);
@@ -1021,9 +1162,9 @@ static void checkDurationTracking(UIWindow *window) {
     UIView *stripe = [[UIView alloc] initWithFrame:CGRectMake(8, 46, 336, 2)];
     [card addSubview:stripe];
     styleNowPlayingBar(container);
-    HARNESS_CHECK(fabs(CGRectGetMinX(stripe.frame) - 17.144) < 0.001 &&
-                  fabs(CGRectGetMaxX(stripe.frame) - 334.856) < 0.001 && CGRectGetMaxY(stripe.frame) == 47);
+    HARNESS_CHECK(CGRectEqualToRect(stripe.frame, CGRectMake(52, 42, 192, 2)) && stripe.layer.cornerRadius == 1);
     [container.view removeFromSuperview];
+    window.traitOverrides.horizontalSizeClass = savedWidth;
     sg_durationFollower = nil;
     UIView *pane = [[UIView alloc] initWithFrame:CGRectMake(20, 10, 200, 48)];
     UIView *slot = [[UIView alloc] initWithFrame:host.bounds];
@@ -1050,6 +1191,13 @@ static void checkDurationTracking(UIWindow *window) {
     [center postNotificationName:UISceneDidActivateNotification object:window.windowScene];
     [sg_durationFollower follow:slot glass:pane];
     HARNESS_CHECK(CGRectGetMidX(track.frame) == 160 && !sg_durationFollower.link);
+    pane.center = CGPointMake(180, 34);
+    [sg_durationFollower follow:slot glass:pane];
+    HARNESS_CHECK(sg_durationFollower.link);
+    harnessMotion = reduceMotion;
+    [center postNotificationName:UIAccessibilityReduceMotionStatusDidChangeNotification object:nil];
+    HARNESS_CHECK(!sg_durationFollower.link && CGRectGetMidX(track.frame) == 180);
+    harnessMotion = savedMotion;
     sg_durationFollower = nil;
     [slot removeFromSuperview];
     [pane removeFromSuperview];
@@ -1344,6 +1492,7 @@ static void finishBarCheck(void) {
 
 static void runCapsuleCheck(void) {
     checkCapsule();
+    if (SGCurrentVisualMode()) checkMarqueeFonts();
 #if TARGET_OS_MACCATALYST
     finishBarCheck();
 #endif
@@ -1540,6 +1689,7 @@ static void runDisabled(void) {
     checkPagedMarquee(YES);
     checkBarTransitions();
     checkSwipes();
+    checkPlaybackActions();
     checkNextButton();
     checkConnectButton();
     checkBarWash();

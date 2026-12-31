@@ -2,6 +2,10 @@
 #undef NDEBUG
 #include <assert.h>
 #ifdef SIX_MODEL
+#include <pthread.h>
+#include <stdatomic.h>
+static void observed(size_t bytes, int direction, bool reused);
+#define SIX_SCRATCH_OBSERVE observed
 #include "../../tweak/Sources/Shared/MixDJ/EchoSixModel.h"
 #ifdef __APPLE__
 #include <sys/resource.h>
@@ -66,10 +70,93 @@ static void render(int total, int channels) {
 }
 
 #ifdef SIX_MODEL
+// Stop once, inside a real prediction, after ORT requests a large tensor.
+// The control thread must be able to interrupt without touching the session.
+static _Atomic size_t liveBytes, hits;
+static atomic_bool armed;
+static pthread_mutex_t gate = PTHREAD_MUTEX_INITIALIZER;
+static pthread_cond_t changed = PTHREAD_COND_INITIALIZER;
+static bool paused, resume, finished, prediction;
+
+static void observed(size_t bytes, int direction, bool reused) {
+    if (direction < 0) {
+        assert(atomic_fetch_sub(&liveBytes, bytes) >= bytes);
+        return;
+    }
+    atomic_fetch_add(&liveBytes, bytes);
+    if (reused) atomic_fetch_add(&hits, 1);
+    if (bytes < SixMiB || !atomic_exchange(&armed, false)) return;
+    pthread_mutex_lock(&gate);
+    paused = true;
+    pthread_cond_broadcast(&changed);
+    while (!resume) pthread_cond_wait(&changed, &gate);
+    pthread_mutex_unlock(&gate);
+}
+
+static void *runPrediction(void *context) {
+    prediction = SixPredict(context);
+    pthread_mutex_lock(&gate);
+    finished = true;
+    pthread_cond_broadcast(&changed);
+    pthread_mutex_unlock(&gate);
+    return NULL;
+}
+
+static void interruptPrediction(EchoSixModel *model) {
+    pthread_t worker;
+    atomic_store(&armed, true);
+    assert(!pthread_create(&worker, NULL, runPrediction, model));
+    pthread_mutex_lock(&gate);
+    while (!paused && !finished) pthread_cond_wait(&changed, &gate);
+    assert(paused && !finished);
+    SixInterrupt(model, false);
+    resume = true;
+    pthread_cond_broadcast(&changed);
+    pthread_mutex_unlock(&gate);
+    assert(!pthread_join(worker, NULL));
+    assert(!prediction);
+    puts("PASS interrupting a six-source prediction in flight");
+}
+
+static void checkEmpty(SixScratch *scratch) {
+    for (int i = 0; i < SixScratchSlots; ++i) assert(!atomic_load(&scratch->spare[i]));
+}
+
+static void checkScratch(void) {
+    SixScratch scratch = {0};
+    OrtAllocator *allocator = &scratch.allocator;
+    assert(!SixAlloc(allocator, 0) && !SixAlloc(allocator, SIZE_MAX));
+    SixFree(allocator, NULL);
+    size_t sizes[] = {SixMiB, 2 * SixMiB, 4 * SixMiB, 6 * SixMiB, 10 * SixMiB};
+    void *buffers[SixScratchSlots];
+    for (int i = 0; i < SixScratchSlots; ++i) {
+        buffers[i] = SixAlloc(allocator, sizes[i]);
+        assert(buffers[i] && (uintptr_t)buffers[i] % SixAlignment == 0);
+        for (int j = 0; j < i; ++j) assert(buffers[j] != buffers[i]);
+    }
+    for (int i = 0; i < SixScratchSlots; ++i) SixFree(allocator, buffers[i]);
+    for (int i = 0; i < SixScratchSlots; ++i) {
+        size_t size = (i < 3 ? 4 : i == 3 ? 8 : 16) * SixMiB;
+        void *reused = SixAlloc(allocator, size);
+        assert(reused == buffers[i]);
+        ((volatile uint8_t *)reused)[size - 1] = 42;
+    }
+    checkEmpty(&scratch);
+    for (int i = 0; i < SixScratchSlots; ++i) SixFree(allocator, buffers[i]);
+    void *large = SixAlloc(allocator, 64 * SixMiB);
+    assert(large);
+    checkEmpty(&scratch);
+    SixFree(allocator, large);
+    checkEmpty(&scratch);
+    assert(!atomic_load(&liveBytes));
+    assert(atomic_exchange(&hits, 0) == SixScratchSlots);
+    puts("PASS bounded six-source scratch reuse, alignment and large tensor release");
+}
+
 static void checkPeak(const char *phase) {
 #ifdef __APPLE__
     // The Mac model test runs in its own process. Darwin reports bytes and
-    // includes transient allocations that have gone by the time SixOpen returns.
+    // includes transient allocations that have gone by the time SixLoad returns.
     struct rusage usage;
     assert(getrusage(RUSAGE_SELF, &usage) == 0);
     fprintf(stderr, "Echo Six peak RSS after %s: %ld bytes\n", phase, usage.ru_maxrss);
@@ -79,18 +166,7 @@ static void checkPeak(const char *phase) {
 #endif
 }
 
-static void predict(const ORTCHAR_T *path) {
-    EchoSixAudio *audio = calloc(1, sizeof *audio);
-    EchoSixModel model = {0};
-    assert(audio);
-    if (!SixOpen(&model, path, audio)) { fprintf(stderr, "%s\n", model.error); exit(1); }
-    checkPeak("session creation");
-    for (int i = 0; i < SixWindow; i++) {
-        audio->input[0][i] = 0.2f * sinf(0.01311f * i);
-        audio->input[1][i] = 0.2f * sinf(0.03135f * i);
-    }
-    if (!SixPredict(&model)) { fprintf(stderr, "%s\n", model.error); exit(1); }
-    checkPeak("prediction");
+static void checkOutput(EchoSixAudio *audio) {
     for (int s = 0; s < SixCount; s++) {
         double energy = 0;
         for (int c = 0; c < 2; c++) for (int i = 0; i < SixWindow; i++) {
@@ -100,9 +176,63 @@ static void predict(const ORTCHAR_T *path) {
         assert(isfinite(energy) && energy > 0);
         printf("%s has finite stereo output, energy %.4f\n", SixFiles[s], energy);
     }
-    SixInterrupt(&model);
-    assert(!SixPredict(&model));
-    SixClose(&model);
+}
+
+static void checkClosed(EchoSixModel *model) {
+    assert(SixClose(model));
+    checkEmpty(&model->scratch);
+    assert(!atomic_load(&liveBytes));
+    assert(!model->api && SixClose(model));
+}
+
+static void predict(const ORTCHAR_T *path) {
+    EchoSixAudio *audio = calloc(1, sizeof *audio);
+    EchoSixModel model = {0};
+    assert(audio);
+    assert(!SixHasHeadroom(0) && !SixHasHeadroom(SixMemoryRequired - 1) && SixHasHeadroom(SixMemoryRequired));
+    const ORTCHAR_T missing[] = {0};
+    assert(SixConfigure(&model) && !SixLoad(&model, missing, audio));
+    assert(model.error[0]);
+    checkClosed(&model);
+    assert(SixConfigure(&model));
+    SixInterrupt(&model, true);
+    // Loading can complete before ORT observes a cancellation request. The
+    // worker discards the session in either case before retrying the window.
+    SixLoad(&model, path, audio);
+    checkClosed(&model);
+    puts("PASS six-source memory guard, partial load cleanup and load cancellation");
+
+    if (!SixConfigure(&model) || !SixLoad(&model, path, audio)) {
+        fprintf(stderr, "%s\n", model.error);
+        exit(1);
+    }
+    checkPeak("session creation");
+    for (int i = 0; i < SixWindow; i++) {
+        audio->input[0][i] = 0.2f * sinf(0.01311f * i);
+        audio->input[1][i] = 0.2f * sinf(0.03135f * i);
+    }
+    atomic_store(&hits, 0);
+    if (!SixPredict(&model)) { fprintf(stderr, "%s\n", model.error); exit(1); }
+    checkPeak("prediction");
+    checkEmpty(&model.scratch);
+    checkOutput(audio);
+    assert(atomic_exchange(&hits, 0));
+    // Require every output to be rewritten after the cache has been drained.
+    memset(audio->output, 0xff, sizeof audio->output);
+    if (!SixPredict(&model)) { fprintf(stderr, "%s\n", model.error); exit(1); }
+    checkPeak("second prediction");
+    checkEmpty(&model.scratch);
+    checkOutput(audio);
+    size_t reuse = atomic_load(&hits);
+    assert(reuse);
+    printf("PASS %zu tensor buffer reuses during second prediction\n", reuse);
+    interruptPrediction(&model);
+    checkEmpty(&model.scratch);
+    checkClosed(&model);
+    checkPeak("interruption and close");
+    assert(SixConfigure(&model) && SixLoad(&model, path, audio));
+    checkClosed(&model);
+    checkPeak("reopen");
     free(audio);
 }
 #endif
@@ -120,6 +250,7 @@ int main(int argc, char **argv) {
     puts("PASS six WAVs, exact length, mono, stereo, seam fades, residual, invalid output and size limit");
 #ifdef SIX_MODEL
     assert(argc == 2);
+    checkScratch();
     predict(argv[1]);
 #else
     (void)argc; (void)argv;

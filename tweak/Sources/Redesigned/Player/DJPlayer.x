@@ -17,8 +17,10 @@
 // Connect shows Spotify's own glyph again, Lyrics and Queue draw Spotify's Encore glyphs (SGRPlayerFooterGlyph; the
 // DJ's footer has no queue control of Spotify's to give back), and the mask and the waveform come out for the disc.
 #import "Core/SGCore.h"
+#import "Core/SGVisualMode.h"
 #import "Redesigned/Kit/SGRKit.h"
 #import "Player.h"
+#import "PlayerTransport.h"
 
 static const CGFloat kSkipGlyphSize = 32, kFooterGlyphSize = 20;
 // Four footer slots when DJ stays in the footer (speaking / page open / no title slot), and three normal
@@ -50,7 +52,7 @@ static void skipGlyph(UIView *host, NSString *identifier, const void *findKey, N
     if (!button) return;
     static Class icon;
     if (!icon) icon = NSClassFromString(@"SPTEncoreIconView");
-    SGRGlyphView *glyph = SGRPlayerGlyphFor(button, &kGlyphKey, symbol, kSkipGlyphSize);
+    SGRGlyphView *glyph = SGRPlayerGlyphFor(button, &kGlyphKey, symbol, SGCurrentVisualMode() ? 26 : kSkipGlyphSize);
     // Spotify's own icon, a Swift view SGRSuppress cannot keep (PlayerControls.x), or a plain image view.
     SGForEachView(button, ^(UIView *view) {
         if (view == glyph) return;
@@ -63,8 +65,8 @@ static void skipGlyph(UIView *host, NSString *identifier, const void *findKey, N
 static void styleControls(UIViewController *unit) {
     UIView *host = unit.viewIfLoaded;
     if (!host || host.bounds.size.width < 100) return;
-    skipGlyph(host, @"SPTNowPlayingPreviousTrackButton", &kPrevKey, @"backward.fill");
-    skipGlyph(host, @"SPTNowPlayingNextTrackButton", &kNextKey, @"forward.fill");
+    skipGlyph(host, @"SPTNowPlayingPreviousTrackButton", &kPrevKey, SGRTransportSkipSymbol(NO));
+    skipGlyph(host, @"SPTNowPlayingNextTrackButton", &kNextKey, SGRTransportSkipSymbol(YES));
     SGRPlayerPlayGlyphIn(host);
 
     static dispatch_once_t once;

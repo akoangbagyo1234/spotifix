@@ -51,6 +51,10 @@
 #import "Core/SGCore.h"
 #import "Core/SGLog.h"
 #import "Shared/Player/PlaybackLog.h"
+#import "Shared/AlbumMode/AlbumMode.h"
+#import "EchoJourney.h"
+#import "EchoTools.h"
+#import "EchoControls.h"
 #import "Shared/Player/PlayerState.h"
 #import "Shared/Player/DJQueue.h"
 #import "Shared/GlassNotice/SGGlassNotice.h"
@@ -73,6 +77,14 @@
 #import "MixDJEleven.h"
 #import "MixDJLines.h"
 #import "MixDJTaste.h"
+#import "EchoCooldown.h"
+#import "EchoDiscovery.h"
+#import "EchoDiscoveryScore.h"
+#import "Shared/SongSnooze/SongSnooze.h"
+#import "Shared/SongSnooze/SnoozeStore.h"
+#import "EchoPreview.h"
+#import "EchoPreviewRules.h"
+#import "Shared/Account/SGAccountScope.h"
 
 NSNotificationName const SGMixDJChangedNotification = @"SGMixDJChangedNotification";
 
@@ -137,7 +149,7 @@ NSString *SGMixDJLog(void) {
 #pragma mark - settings
 
 BOOL SGMixDJOn(void) {
-    return SGHidden(SGKeyMixDJ);
+    return SGHidden(SGKeyMixDJ) && !SGAlbumModeActive();
 }
 
 BOOL SGMixDJSuggestionsOnly(void) {
@@ -333,6 +345,7 @@ static NSDictionary *sg_pick;        // uri, title, artist, line, claude
 static NSObject *sg_pickIdentity;
 static NSDictionary *sg_queued;      // the pick last put in the queue, for its line as it starts; "for" is the song it follows
 static NSString *sg_queuedEntry;    // Spotify's entry of that copy (its UID), once the DJ has seen it among the songs to come
+static SGAccountScope *sg_cooldownQueuedOwner, *sg_cooldownPendingOwner;
 // Spotify's next song as the song playing last reported it (SGMixDJWatcher): a replaced copy that starts without having
 // been next was tapped or moved by the listener (skipOwn). Nil until a report says.
 static NSString *sg_nextBefore;
@@ -711,6 +724,7 @@ static BOOL spotifyDJPlaying(SPTPlayerState *state) {
 
 // Why the DJ leaves this song alone, or nil.
 static NSString *passOver(SPTPlayerState *state) {
+    if (SGAlbumModeActive()) return SGL(@"settings.albummode.title", @"Album Mode");
     NSString *uri = trackURIOf(state.track);
     if (!SGMixDJIsTrackURI(uri)) return @"Waiting for a song.";
     if (spotifyDJPlaying(state)) return @"Spotify's own DJ is playing.";
@@ -930,6 +944,7 @@ static void loadLists(void (^done)(void)) {
 // lowercase name, the log's own key), the songs played 3 times or more, and the top artists by name. Counted again
 // ten minutes later at most.
 static NSDictionary<NSString *, NSNumber *> *sg_yourArtists, *sg_yourSongs;
+static NSSet<NSString *> *sg_heardSongs;
 static NSArray<NSString *> *sg_yourTop;
 static NSDate *sg_tasteAt;
 
@@ -951,6 +966,7 @@ static void loadTaste(void) {
     for (NSString *uri in songs) if ([songs countForObject:uri] >= 3) bySong[uri] = @([songs countForObject:uri]);
     sg_yourArtists = byArtist;
     sg_yourSongs = bySong;
+    sg_heardSongs = [NSSet setWithArray:songs.allObjects];
     sg_yourTop = [[artists.allObjects sortedArrayUsingComparator:^NSComparisonResult(NSString *a, NSString *b) {
         NSUInteger x = [artists countForObject:a], y = [artists countForObject:b];
         return x > y ? NSOrderedAscending : x < y ? NSOrderedDescending : [a compare:b];
@@ -980,6 +996,7 @@ typedef struct {
     NSInteger popularity, keySteps;   // keySteps: Camelot steps from the song playing, -1 unknown
     int tier;
     double memory;   // the taste memory's standing of its artists and of the song itself (MixDJTaste.h)
+    double songMemory, discoveryBias;
     double steer;    // what the listener's steering adds (steerScore), taken out again when it is weighed afresh
     double liked;    // of that, what More like this adds
     double way;      // with More energy or Calmer in force: how far it moves the way asked, in steps of 2 dB or 4% of
@@ -1015,6 +1032,9 @@ static NSString *plainTitle(NSString *title) {
 // for ("" for none) and who chose it (nil for the DJ). A song playing that is in it goes on to the one after it with no
 // request.
 static NSArray<NSString *> *sg_set;
+// Only the exact plan confirmed in Preview may override one-at-a-time
+// picking. A new ranking, vibe or steering decision releases that plan.
+static __weak NSArray<NSString *> *sg_reviewedSet;
 static NSDictionary<NSString *, NSString *> *sg_setLines, *sg_setSegues, *sg_setWhy;
 static NSDictionary<NSString *, NSDictionary *> *sg_setInfo;
 static NSString *sg_setVibe, *sg_setBrain;
@@ -1069,12 +1089,50 @@ static BOOL planningSets(void) {
     return cloudSetsNow() || localSets();
 }
 
+static BOOL echoMaySuggest(NSString *uri) {
+    return SGEchoCooldownAllows(uri) && !SGSongSnoozed(uri);
+}
+
+// Record a slot only after a pick actually starts. A manual song, a paused
+// queue entry or a discarded preview never changes the rotation.
+static NSMutableArray<NSString *> *rotationHistory(void) {
+    static SGAccountScope *owner;
+    static NSMutableArray<NSString *> *artists;
+    if (owner != SGAccountScope.current) {
+        owner = SGAccountScope.current;
+        artists = owner ? [NSMutableArray array] : nil;
+    }
+    return artists;
+}
+
+static BOOL rotationAllows(NSArray<NSString *> *recent, NSDictionary *info, NSUInteger gap) {
+    if (!gap || !recent.count) return YES;
+    NSString *artist = [info[@"artistIDs"] firstObject];
+    return !artist.length || SGEchoRotationAllowed(gap, [recent indexOfObject:artist]);
+}
+
+static void advanceRotation(NSMutableArray<NSString *> *recent, NSString *artist) {
+    [recent insertObject:artist ?: @"" atIndex:0];
+    if (recent.count > SGEchoArtistLimit) [recent removeLastObject];
+}
+
+static NSString *echoWaitReason(void) {
+    return SGL(@"settings.mixdj.cooldown_wait", @"Echo will leave this song out of its picks for now. Your queue will continue.");
+}
+
 NSArray<NSString *> *SGMixDJSetAhead(void) {
     NSUInteger at = sg_pick ? [sg_set indexOfObject:sg_pick[@"uri"]] : NSNotFound;
     if (at == NSNotFound || !SGMixDJOn()) return @[];
     NSMutableArray<NSString *> *ahead = [NSMutableArray array];
+    NSMutableArray *rotation = [rotationHistory() mutableCopy];
+    NSUInteger gap = SGEchoRotationGap();
+    advanceRotation(rotation, [sg_pick[@"artistIDs"] firstObject]);
     for (NSUInteger i = at + 1; i < sg_set.count; i++) {
+        if (!echoMaySuggest(sg_set[i])) continue;
         NSDictionary *info = sg_setInfo[sg_set[i]];
+        if (!rotationAllows(rotation, info, gap)) continue;
+        if (sg_set == sg_reviewedSet && !SGEchoPreviewAllowed(sg_set[i], info)) continue;
+        advanceRotation(rotation, [info[@"artistIDs"] firstObject]);
         NSArray *artists = info[@"artists"];
         if (info) [ahead addObject:[NSString stringWithFormat:@"%@ · %@", info[@"title"], artists.firstObject ?: @""]];
     }
@@ -1085,18 +1143,26 @@ NSArray<NSString *> *SGMixDJSetAhead(void) {
 // sg_lineMood is the mood of the last pick made.
 static NSUInteger sg_mood, sg_lineMood;
 static NSString *pickDetails(SGMixDJGathered *g, NSString *uri, NSString *previous);
+static NSDictionary *pickFacts(SGMixDJGathered *g, NSString *uri, NSString *previous);
 
 // `brain` is who picked ("Apple Intelligence" or Claude's model), nil for the DJ's own ranking. `segue` is the line's
 // fixed sentence for ElevenLabs (MixDJLines.h), `why` the tags the card shows, each nil when there is none.
 static void finishPick(NSUInteger generation, SGMixDJGathered *g, NSDictionary *info, NSString *uri, NSString *line, NSString *segue, NSString *why,
                        NSString *brain, NSString *how, NSString *status) {
     if (generation != sg_generation) return;
+    if (!echoMaySuggest(uri) || !rotationAllows(rotationHistory(), info, SGEchoRotationGap())) {
+        sg_pick = nil;
+        sg_pickIdentity = nil;
+        setStage(SGMixDJStageWaiting, echoWaitReason());
+        return;
+    }
     NSArray *artists = info[@"artists"];
     sg_pickIdentity = [NSObject new];
     sg_pick = @{@"uri": uri, @"title": info[@"title"] ?: @"A song", @"artist": artists.firstObject ?: @"",
                 @"artistIDs": [info[@"artistIDs"] isKindOfClass:NSArray.class] ? info[@"artistIDs"] : @[],
                 @"artists": [artists isKindOfClass:NSArray.class] ? artists : @[],
                 @"details": pickDetails(g, uri, sg_for) ?: @"", @"detailsFor": sg_for ?: @"",
+                @"facts": pickFacts(g, uri, sg_for) ?: @{},
                 @"line": line ?: @"", @"segue": segue ?: @"", @"why": why ?: @"", @"claude": @(brain != nil), @"brain": brain ?: @""};
     sg_lineMood = sg_mood;
     sg_heldNoted = nil;
@@ -1118,6 +1184,7 @@ static void finishPick(NSUInteger generation, SGMixDJGathered *g, NSDictionary *
 // What the DJ knows of its candidates once gathered: the song playing, their details, their scores best first, and
 // tempo and key for those it could read.
 @interface SGMixDJGathered : NSObject
+@property (nonatomic, weak) SGAccountScope *previewOwner;
 @property (nonatomic, copy) NSString *current;
 @property (nonatomic, strong) NSDictionary *now, *nowSound, *info;
 @property (nonatomic, strong) NSMutableDictionary<NSString *, NSDictionary *> *sounds;
@@ -1173,6 +1240,34 @@ static NSString *pickDetails(SGMixDJGathered *g, NSString *uri, NSString *previo
     if (keyA && keyB) keys = [keys stringByAppendingFormat:@" · %@", [NSString stringWithFormat:SGL(@"settings.mixdj.pick_steps", @"Key distance %ld"), (long)camelotSteps(a, b)]];
     [rows addObject:keys];
     return [rows componentsJoinedByString:@"\n"];
+}
+
+// Keep the ranking facts with the pick. The next ranking can arrive while
+// this one is playing. A generated introduction is never treated as evidence.
+static NSDictionary *pickFacts(SGMixDJGathered *g, NSString *uri, NSString *previous) {
+    if (!previous || !g.previewOwner || !g.scores[uri]) return nil;
+    SGMixDJScore s = [g scoreOf:uri];
+    NSMutableArray<NSString *> *facts = [NSMutableArray array];
+    if (s.from & SGMixDJFromVibe) [facts addObject:SGL(@"echo.why.vibe", @"It’s in your selected mix.")];
+    if (s.from & SGMixDJFromRadio) [facts addObject:SGL(@"echo.why.radio", @"It’s in the song radio Echo used for this set.")];
+    if (s.from & SGMixDJFromDiscover) [facts addObject:@"Discover Weekly"];
+    if (s.from & SGMixDJFromReleases) [facts addObject:@"Release Radar"];
+    if (s.from & SGMixDJFromDaily) [facts addObject:@"Daily Mix"];
+    if (s.yourArtist) [facts addObject:SGL(@"echo.why.artist", @"You’ve listened to this artist before.")];
+    if (s.memory > 0.05) [facts addObject:SGL(@"echo.why.taste", @"Your past reactions gave this song a boost.")];
+    if (s.steer > 0.05) [facts addObject:SGL(@"echo.why.steer", @"Your steering settings raised its score.")];
+    NSDictionary *from = [previous isEqual:g.current] ? g.nowSound : g.sounds[previous];
+    double gap = tempoGap(g.sounds[uri], from);
+    if (isfinite(gap) && gap <= 0.05)
+        [facts addObject:SGL(@"echo.why.beat", @"Its beat closely matches the previous song.")];
+    NSInteger keys = camelotSteps(g.sounds[uri], from);
+    if (keys >= 0 && keys <= 1) [facts addObject:SGL(@"echo.why.key", @"The two songs have compatible keys.")];
+    NSUInteger rank = [g.ranked indexOfObject:uri];
+    if (rank != NSNotFound && !facts.count)
+        [facts addObject:[NSString stringWithFormat:SGL(@"settings.mixdj.local_rank", @"Local rank %lu/%lu · score %.1f"),
+            (unsigned long)rank + 1, (unsigned long)g.ranked.count, s.score]];
+    if (!facts.count) return nil;
+    return @{@"owner":g.previewOwner, @"text":[facts componentsJoinedByString:@"\n"]};
 }
 
 #pragma mark - steering, as it weighs
@@ -1256,12 +1351,20 @@ static void steerScore(SGMixDJGathered *g, NSString *uri, SGMixDJScore *s, NSDic
         }
         s->steer += s->liked;
     }
+    s->steer += SGEchoJourneyScore(sound, 0);
+    if (sound) s->steer += SGEchoMoodBias((int)SGEchoMoodEnergy(), (int)SGEchoMoodIntensity(),
+        [sound[@"tempo"] doubleValue], sound[@"loudness"] ? [sound[@"loudness"] doubleValue] : NAN);
     s->score += s->steer;
 }
 
 // The nudges as a sentence for Claude; "" for none.
 static NSString *steerSentence(void) {
     NSMutableArray<NSString *> *said = [NSMutableArray array];
+    NSString *journey = SGEchoJourneyPrompt();
+    if (journey.length) [said addObject:journey];
+    NSInteger speed = SGEchoMoodEnergy(), intensity = SGEchoMoodIntensity();
+    if (speed != 50) [said addObject:speed > 50 ? @"Prefer faster beats." : @"Prefer slower beats."];
+    if (intensity != 50) [said addObject:intensity > 50 ? @"Prefer a louder sound." : @"Prefer softer music."];
     NSInteger energy = energyNow();
     if (energy > 0) [said addObject:energy > 1 ? @"The listener asked for a lot more energy: choose songs clearly louder and faster than the one playing."
                                                : @"The listener asked for more energy: lean toward songs louder and faster than the one playing."];
@@ -1323,11 +1426,13 @@ static void gather(NSUInteger generation, NSString *current, NSArray<NSString *>
                    NSDictionary<NSString *, NSNumber *> *radioPlace, NSUInteger soundCount, NSTimeInterval soundWait,
                    void (^done)(SGMixDJGathered *gathered)) {
     NSMutableArray<NSString *> *asked = [[pool subarrayWithRange:NSMakeRange(0, MIN(pool.count, kPoolMost))] mutableCopy];
+    SGAccountScope *previewOwner = SGAccountScope.current;
     [asked addObject:current];
     setStage(SGMixDJStagePicking, @"Reading the songs…");
     detailsOf(asked, ^(NSDictionary<NSString *, NSDictionary *> *info) {
         if (generation != sg_generation) return;
         SGMixDJGathered *g = [SGMixDJGathered new];
+        g.previewOwner = previewOwner;
         g.current = current;
         g.info = info;
         g.now = info[current];
@@ -1362,10 +1467,14 @@ static void gather(NSUInteger generation, NSString *current, NSArray<NSString *>
         for (NSString *uri in asked) {
             if ([from[uri] unsignedIntegerValue] & SGMixDJFromRadio) [radioArtists addObjectsFromArray:info[uri][@"artistIDs"] ?: @[]];
         }
+        NSInteger discovery = SGEchoDiscoveryLevel();
+        NSUInteger rotation = SGEchoRotationGap();
+        NSArray *recentPicks = rotationHistory();
         NSUInteger banned = 0;
         for (NSString *uri in asked) {
             NSDictionary *each = info[uri];
             if (!each || [uri isEqualToString:current]) continue;
+            if (!rotationAllows(recentPicks, each, rotation)) continue;
             if (nowTitle && [plainTitle(each[@"title"]) isEqualToString:nowTitle]) continue;
             // An artist the listener said not to play ("Not this artist") is left out altogether.
             if (SGMixDJTasteBanned(each[@"artistIDs"])) {
@@ -1411,6 +1520,9 @@ static void gather(NSUInteger generation, NSString *current, NSArray<NSString *>
             double artistMemory = SGMixDJTasteOfArtists(each[@"artistIDs"]), songMemory = SGMixDJTasteOfSong(uri);
             s.memory = MAX(-3.5, MIN(1.5, artistMemory)) + 0.6 * MAX(-3.0, MIN(1.5, songMemory));
             taste += s.memory;
+            s.songMemory = songMemory;
+            s.discoveryBias = SGEchoDiscoveryBias(discovery, sg_heardSongs.count > 0, [sg_heardSongs containsObject:uri], s.yourArtist, songMemory);
+            taste += s.discoveryBias;
             taste += 0.4 * arc4random_uniform(1000) / 1000.0;
             s.taste = s.score = taste;
             [g setScore:s of:uri];
@@ -1667,7 +1779,7 @@ static void pickOne(NSUInteger generation, SGMixDJGathered *g, NSString *status)
 // Camelot steps, an energy curve on the songs' loudness (rising gently for the first two thirds, easing after), the
 // same artist twice, and a little of the listener's taste between near-equal fits. Steered with More energy or Calmer,
 // the tempo is wanted to move too, about 2% a song for each step asked, so the set audibly builds or settles.
-static double stepCost(SGMixDJGathered *g, NSString *from, NSString *to, NSUInteger step, NSUInteger length) {
+static double stepCost(SGMixDJGathered *g, NSString *from, NSString *to, NSUInteger step, NSUInteger length, double ahead) {
     NSDictionary *a = g.sounds[from], *b = g.sounds[to];
     NSInteger energy = energyNow();
     double gap = a && b ? tempoGap(a, b) : NAN, shift = a && b ? tempoShift(a, b) : NAN;
@@ -1683,7 +1795,7 @@ static double stepCost(SGMixDJGathered *g, NSString *from, NSString *to, NSUInte
     NSDictionary *fromInfo = [from isEqualToString:g.current] ? g.now : g.info[from];
     if (shares(g.info[to][@"artistIDs"], fromInfo[@"artistIDs"])) cost += 3;
     SGMixDJScore s = [g scoreOf:to];
-    return cost - 0.15 * s.taste - 0.2 * s.steer;
+    return cost - 0.15 * s.taste - 0.2 * s.steer - SGEchoJourneyScore(b, ahead);
 }
 
 // The songs in play order, Smart Reorder's way but here: from `start` (the song playing), each next the one that costs
@@ -1691,18 +1803,28 @@ static double stepCost(SGMixDJGathered *g, NSString *from, NSString *to, NSUInte
 static NSArray<NSString *> *orderSetFrom(SGMixDJGathered *g, NSArray<NSString *> *songs, NSString *start) {
     NSMutableArray<NSString *> *left = [songs mutableCopy], *order = [NSMutableArray array];
     NSString *last = start ?: g.current;
+    NSMutableArray *rotation = [rotationHistory() mutableCopy];
+    NSUInteger gap = SGEchoRotationGap();
+    if (![last isEqual:g.current]) advanceRotation(rotation, [g.info[last][@"artistIDs"] firstObject]);
+    double ahead = 0;
     while (left.count) {
         NSString *best;
         double least = INFINITY;
         for (NSString *uri in left) {
-            double cost = stepCost(g, last, uri, order.count, songs.count);
+            if (!rotationAllows(rotation, g.info[uri], gap)) continue;
+            double cost = stepCost(g, last, uri, order.count, songs.count, ahead);
             if (cost < least) {
                 least = cost;
                 best = uri;
             }
         }
         if (!best) best = left.firstObject;
+        // If no remaining song fits, preserve the order for later review.
+        // The playback gate skips it until enough other artists have played.
+        advanceRotation(rotation, [g.info[best][@"artistIDs"] firstObject]);
         [order addObject:best];
+        double duration = [g.info[best][@"duration"] doubleValue];
+        ahead += isfinite(duration) && duration > 0 ? duration : 180;
         [left removeObject:best];
         last = best;
     }
@@ -1882,6 +2004,9 @@ static BOOL pickFromSet(NSUInteger generation, NSUInteger from, NSString *after)
     NSArray<NSString *> *heard = history();
     for (NSUInteger i = from; i < sg_set.count; i++) {
         NSString *next = sg_set[i];
+        if (!echoMaySuggest(next)) continue;
+        if (!rotationAllows(rotationHistory(), sg_setInfo[next], SGEchoRotationGap())) continue;
+        if (sg_set == sg_reviewedSet && !SGEchoPreviewAllowed(next, sg_setInfo[next])) continue;
         if ([heard containsObject:next] && [heard indexOfObject:next] < 30) continue;
         if (SGMixDJTasteBanned(sg_setInfo[next][@"artistIDs"]) || isSuperseded(next)) continue;
         // A song steering put in Claude's set is the DJ's own.
@@ -1987,6 +2112,15 @@ static void pickFor(SPTPlayerState *state) {
         return;
     }
     BOOL sets = planningSets();
+    if (sg_set && sg_set == sg_reviewedSet) {
+        // A manual queue, another song or an account switch ends this
+        // approval. A reviewed set never resumes mid-way in another session.
+        if (sg_setG.previewOwner && sg_setG.previewOwner == SGAccountScope.current &&
+            sg_setAt < sg_set.count && [sg_set[sg_setAt] isEqual:uri] &&
+            !handQueuedAhead(state, nil) && SGMixDJPlayingPick() && goOnWithSet(generation, uri)) return;
+        sg_set = nil;
+        sg_setAt = NSNotFound;
+    }
     if (sets && (goOnWithSet(generation, uri) || continueSet(generation, state, uri))) return;
     sg_pickingFor = uri;
     setStage(SGMixDJStagePicking, SGL(@"settings.mixdj.opening", @"Opening this song's mix…"));
@@ -2051,6 +2185,10 @@ static void pickFor(SPTPlayerState *state) {
         [played addObject:uri];
         // A copy a nudge replaced is still in Spotify's queue for the DJ to skip: never picked again meanwhile.
         for (NSDictionary *entry in superseded()) [played addObject:entry[@"uri"]];
+        // Read active snoozes once for the whole candidate pool. Eligibility
+        // is checked again before accepting asynchronous picks and set entries.
+        [played addObjectsFromArray:SGSnoozeList(NSUserDefaults.standardUserDefaults, SGAccountScope.current.key, NSDate.date).allKeys];
+        for (NSString *track in source) if (!SGEchoCooldownAllows(track)) [played addObject:track];
         NSMutableArray<NSString *> *pool = [NSMutableArray array];
         for (NSString *track in source) if (![played containsObject:track]) [pool addObject:track];
         // How many each source gave, and how many of those were not played lately.
@@ -2134,6 +2272,8 @@ static NSMutableSet<NSString *> *futureURIs(SPTPlayerState *state) {
     return uris;
 }
 
+#import "EchoPreview.inc"
+
 // A song's tempo and loudness, from what the set or the last pick read, else what is kept.
 static NSDictionary *soundOf(NSString *uri) {
     if (!uri) return nil;
@@ -2194,7 +2334,9 @@ static BOOL replanRest(NSUInteger keep, NSString *start, NSString *what, SGMixDJ
     if (!energyNow() && !likeNow()) {
         for (NSUInteger i = keep; i < sg_set.count; i++) {
             NSString *uri = sg_set[i];
+            if (!echoMaySuggest(uri)) continue;
             NSDictionary *info = sg_setInfo[uri];
+            if (!rotationAllows(rotationHistory(), info, SGEchoRotationGap())) continue;
             if ([uri isEqualToString:playing] || [exclude containsObject:uri] || SGMixDJTasteBanned(info[@"artistIDs"])) continue;
             if ([heard containsObject:uri] && [heard indexOfObject:uri] < 30) continue;
             if ([info[@"artistIDs"] firstObject]) [artists addObject:[info[@"artistIDs"] firstObject]];
@@ -2204,6 +2346,8 @@ static BOOL replanRest(NSUInteger keep, NSString *start, NSString *what, SGMixDJ
     }
     for (NSString *uri in g.ranked) {
         if (chosen.count >= length) break;
+        if (!echoMaySuggest(uri)) continue;
+        if (!rotationAllows(rotationHistory(), g.info[uri], SGEchoRotationGap())) continue;
         SGMixDJScore s = [g scoreOf:uri];
         if (s.tier == 3 || s.taste < -1.5 || [head containsObject:uri] || [chosen containsObject:uri] || [uri isEqualToString:playing]
             || [exclude containsObject:uri]) continue;
@@ -2272,6 +2416,8 @@ static BOOL repickOne(NSUInteger generation, NSString *what, SGMixDJSteer kind, 
     [g rank];
     NSString *best;
     for (NSString *uri in g.ranked) {
+        if (!echoMaySuggest(uri)) continue;
+        if (!rotationAllows(rotationHistory(), g.info[uri], SGEchoRotationGap())) continue;
         if (SGMixDJTasteBanned(g.info[uri][@"artistIDs"]) || [exclude containsObject:uri]) continue;
         best = uri;
         break;
@@ -2897,6 +3043,10 @@ static void pickMissing(SPTPlayerState *state, NSString *why);
 // command the queue's own Add to queue uses, after what is queued) when `playNext` is NO or there is no Play next. The
 // way taken, or nil with why not in `missing`.
 static NSString *sendPick(NSString *uri, BOOL playNext, NSString **missing) {
+    if (!echoMaySuggest(uri)) {
+        *missing = @"Echo repeat interval or snooze";
+        return nil;
+    }
     id player = SGPlayer();
     Class wrapper = NSClassFromString(@"SPTPlayerQueueWrapperImpl"), trackClass = NSClassFromString(@"SPTPlayerTrack");
     SEL first = NSSelectorFromString(@"queueTrackPlayNext:");
@@ -3133,7 +3283,17 @@ NSString *SGMixDJWantedNext(void) {
 // pick after it and all of them play once the DJ stops.
 static void adoptLeftover(SPTPlayerState *state, SPTPlayerTrack *track) {
     NSString *uri = trackURIOf(track);
+    // A previous automatic pick and a listener's new copy can have the same URI.
+    // Decline to claim it as a fresh recommendation, leaving the real queue alone.
+    if (!echoMaySuggest(uri)) {
+        if ([sg_queued[@"uri"] isEqual:uri]) sg_queued = nil;
+        sg_pick = nil;
+        sg_pickIdentity = nil;
+        setStage(SGMixDJStageWaiting, echoWaitReason());
+        return;
+    }
     NSDictionary *pick = [sg_queued[@"uri"] isEqualToString:uri] ? sg_queued : nil;
+    if (!pick) sg_cooldownQueuedOwner = nil;
     NSString *entry = pick && sg_queuedEntry ? sg_queuedEntry : entryOf(track);
     if (!pick) {
         NSString *title = [track respondsToSelector:@selector(trackTitle)] && track.trackTitle.length ? track.trackTitle : @"A song";
@@ -3182,6 +3342,18 @@ static void queuePick(SPTPlayerState *state, NSObject *suggestion) {
     } else if (suggestion) return;
     NSDictionary *pick = sg_pick;
     NSString *uri = pick[@"uri"];
+    if (sg_set && sg_set == sg_reviewedSet &&
+        (!sg_setG.previewOwner || sg_setG.previewOwner != SGAccountScope.current ||
+         !SGEchoPreviewAllowed(uri, sg_setInfo[uri]) || handQueuedAhead(state, nil))) {
+        sg_set = nil;
+        sg_setAt = NSNotFound;
+        pickFor(state);
+        return;
+    }
+    if (!echoMaySuggest(uri)) {
+        pickFor(state);
+        return;
+    }
     NSMutableDictionary *queued = [pick mutableCopy];
     queued[@"for"] = sg_for ?: @"";
     SPTPlayerTrack *next = nextOf(state);
@@ -3204,6 +3376,7 @@ static void queuePick(SPTPlayerState *state, NSObject *suggestion) {
         setStage(SGMixDJStageQueued, queuedStatus());
         sg_queued = queued;
         sg_queuedEntry = entryOf(next);
+        sg_cooldownQueuedOwner = queuedByHand(next) ? nil : SGAccountScope.current;
         SGMixDJPrepareTalk(pick);
         planHandover(trackURIOf(state.track), pick);
         return;
@@ -3238,6 +3411,7 @@ static void queuePick(SPTPlayerState *state, NSObject *suggestion) {
     queued[@"automatic"] = @(suggestion == nil);
     sg_queued = queued;
     sg_queuedEntry = nil;
+    sg_cooldownQueuedOwner = SGAccountScope.current;
     SGMixDJPrepareTalk(pick);
     planHandover(trackURIOf(state.track), pick);
 }
@@ -3392,6 +3566,7 @@ static void notePlayed(SPTPlayerState *state, NSString *uri) {
 // The DJ's pick playing now, its artists and context, and how long it has played: before its last pause, and since it
 // last started playing (0 while paused).
 static NSString *sg_playingPick, *sg_playingContext, *sg_playingEntry;
+static NSDictionary *sg_playingEvidence;
 static NSArray<NSString *> *sg_playingArtists;
 // Some reports omit the UID. Keep the last one seen for this URI, including a different copy.
 static NSString *sg_reportedEntry;
@@ -3410,6 +3585,32 @@ BOOL SGMixDJPlayingPick(void) {
     SGMixDJPlaybackIdentity pick = {sg_playingPick, sg_playingEntry, sg_playingContext};
     SGMixDJPlaybackIdentity playing = {trackURIOf(state.track), entryOf(state.track) ?: sg_reportedEntry, SGURIString(state.contextURI)};
     return SGMixDJMatchesPlayingPick(SGMixDJOn(), spotifyDJPlaying(state), pick, playing);
+}
+
+NSDictionary *SGEchoPickFacts(BOOL playing) {
+    NSDictionary *pick = playing ? sg_playingEvidence : sg_pick;
+    if (!pick || !SGMixDJOn() || !SGAccountScope.current || pick[@"facts"][@"owner"] != SGAccountScope.current) return nil;
+    if (playing) {
+        if (!SGMixDJPlayingPick() || ![sg_playingPick isEqual:pick[@"uri"]]) return nil;
+    } else if ((sg_stage != SGMixDJStageQueued && sg_stage != SGMixDJStageReady) ||
+               ![pick[@"detailsFor"] isEqual:trackURIOf(SGPlayerState().track)]) return nil;
+    NSString *text = pick[@"facts"][@"text"];
+    if (SGHidden(SGKeyMixDJTechnical) && [pick[@"details"] length])
+        text = [text stringByAppendingFormat:@"\n\n%@", pick[@"details"]];
+    return @{@"title":pick[@"title"], @"artist":pick[@"artist"], @"reason":text};
+}
+
+// Pause and buffering reports can identify a queue entry before it starts.
+// A matching URI with a different queue UID is a different playback.
+static void recordEchoStart(SPTPlayerState *state) {
+    if (!sg_cooldownPendingOwner || !state.isPlaying || state.isPaused || state.isLoading) return;
+    if (sg_playingEntry.length && ![sg_playingEntry isEqual:entryOf(state.track)]) return;
+    SGAccountScope *account = sg_cooldownPendingOwner;
+    sg_cooldownPendingOwner = nil;
+    if (account == SGAccountScope.current && SGMixDJPlayingPick()) {
+        advanceRotation(rotationHistory(), sg_playingArtists.firstObject);
+        SGEchoCooldownStarted(sg_playingPick);
+    }
 }
 
 // Paused or playing again: the pick playing counts only the time it was heard.
@@ -3437,6 +3638,7 @@ static BOOL noteSkip(SPTPlayerState *state, NSString *uri) {
     NSArray<NSString *> *artists = sg_playingArtists ?: @[], *names = sg_playingNames ?: @[];
     BOOL against = sg_playingAgainst;
     sg_playingPick = nil;
+    sg_playingEvidence = nil;
     sg_playingEntry = nil;
     sg_reportedEntry = nil;
     sg_playingLast = nil;
@@ -3579,6 +3781,7 @@ static void followEarlyJump(SPTPlayerState *previous, SPTPlayerState *state, NSS
 }
 
 static void songStarted(SPTPlayerState *state, SPTPlayerState *previous) {
+    sg_cooldownPendingOwner = nil;
     NSString *uri = trackURIOf(state.track);
     remember(uri);
     notePlayed(state, uri);
@@ -3612,6 +3815,7 @@ static void songStarted(SPTPlayerState *state, SPTPlayerState *previous) {
         NSDictionary *pick = sg_queued;
         sg_queued = nil;
         sg_playingPick = uri;
+        sg_playingEvidence = [pick[@"detailsFor"] isEqual:trackURIOf(previous.track)] ? pick : nil;
         sg_reportedEntry = entryOf(state.track);
         sg_playingEntry = sg_queuedEntry ?: sg_reportedEntry;
         sg_playingContext = SGURIString(state.contextURI);
@@ -3624,6 +3828,9 @@ static void songStarted(SPTPlayerState *state, SPTPlayerState *previous) {
         sg_playingHeard = 0;
         sg_playingSince = state.isPaused ? 0 : CFAbsoluteTimeGetCurrent();
         sg_playingLast = state;
+        sg_cooldownPendingOwner = sg_cooldownQueuedOwner;
+        sg_cooldownQueuedOwner = nil;
+        recordEchoStart(state);
         announce(pick);
     } else {
         SGMixDJTalkOverPick(nil);
@@ -3677,6 +3884,13 @@ static void pickAfterSettle(NSString *uri) {
     sg_settle = SGMixDJSettleWaiting;
     setStage(SGMixDJStagePicking, SGL(@"settings.mixdj.listening_now", @"Listening…"));
     if (generation == sg_generation) updateSettle(SGPlayerState(), NO);
+}
+
+void SGEchoCooldownChanged(void) {
+    // Only reconsider a pending suggestion. Never withdraw music from Spotify's queue.
+    if (SGMixDJOn() && sg_stage == SGMixDJStageReady && !echoMaySuggest(sg_pick[@"uri"]))
+        pickAfterSettle(trackURIOf(SGPlayerState().track));
+    else changed();
 }
 
 // Whether the DJ was on before the last switch, from launch: Settings' row stores the key before it calls SGMixDJSetOn,
@@ -3757,6 +3971,7 @@ void SGMixDJSetOn(BOOL on) {
     BOOL switchedOn = on && !sg_wasOn;
     sg_wasOn = on;
     SGSetEnabled(SGKeyMixDJ, on);
+    if (!on) SGEchoJourneyStop();
     if (on) observePlaylist(SGPlayerState());
     SGEchoStagePlayback(SGPlayerState());
     SGMixDJNote(on ? @"on" : @"off");
@@ -3790,14 +4005,14 @@ void SGMixDJSetOn(BOOL on) {
         SGMixDJNote(voices.count ? [NSString stringWithFormat:@"ElevenLabs: %lu voices listed ahead of the first line", (unsigned long)voices.count]
                                  : [NSString stringWithFormat:@"ElevenLabs: the voices did not list (%@)", error ?: @"none"]);
     });
-    if (switchedOn) {
+    if (switchedOn && !SGAlbumModeActive()) {
         SGMixDJNote([@"taste memory: " stringByAppendingString:SGMixDJTasteSummary()]);
         sg_mood++;
         SGMixDJGreet();
         // The vibes made on this iPhone, for Mix it up from the player's menu before the sheet was ever opened.
         SGMixDJMakeLocalVibes();
     }
-    if (on && SGPlayerState()) pickFor(SGPlayerState());
+    if (on && SGPlayerState() && !SGAlbumModeActive()) pickFor(SGPlayerState());
     else setStage(SGMixDJStageIdle, nil);
 }
 
@@ -3885,15 +4100,112 @@ static void noteNextBefore(SPTPlayerState *state) {
     if (next.length) sg_nextBefore = next;
 }
 
+// Re-rank only uncommitted recommendations. A song in the physical queue
+// stays there, including a listener's manually accepted suggestion.
+static void refreshEchoRanking(void) {
+    sg_set = nil;
+    sg_setAt = NSNotFound;
+    sg_setG = sg_lastG = nil;
+    NSString *track = trackURIOf(SGPlayerState().track);
+    if (SGMixDJOn() && sg_stage != SGMixDJStageQueued && SGMixDJIsTrackURI(track))
+        pickAfterSettle(track);
+    else changed();
+}
+
+void SGEchoJourneyDidChange(void) { refreshEchoRanking(); }
+void SGEchoDiscoveryChanged(void) { refreshEchoRanking(); }
+void SGEchoRotationChanged(void) { refreshEchoRanking(); }
+
+void SGEchoMoodChanged(void) {
+    // Leave explicitly reviewed picks and the player's live queue alone.
+    // Re-score the current shortlist locally. Moving a slider must not make
+    // another cloud request, cancel a pending queue command or use credits.
+    if (!SGMixDJOn() || (sg_set && sg_set == sg_reviewedSet)) return;
+    if (sg_stage == SGMixDJStageQueued) {
+        sg_set = nil;
+        sg_setAt = NSNotFound;
+        sg_setG = nil;
+        changed();
+        return;
+    }
+    if (sg_stage != SGMixDJStageReady || !sg_pickIdentity) return;
+    SGEchoPreview *available = SGEchoPreviewSnapshot();
+    SGMixDJGathered *g = previewRanking();
+    if (!available || !g || g.previewOwner != SGAccountScope.current) return;
+    NSSet *eligible = [NSSet setWithArray:available.pool];
+    NSInteger discovery = SGEchoDiscoveryLevel();
+    NSDictionary *sound = soundOf(sg_for);
+    for (NSString *uri in g.ranked) {
+        SGMixDJScore s = [g scoreOf:uri];
+        double bias = SGEchoDiscoveryBias(discovery, sg_heardSongs.count > 0, [sg_heardSongs containsObject:uri], s.yourArtist, s.songMemory);
+        s.taste += bias - s.discoveryBias;
+        s.score += bias - s.discoveryBias;
+        s.discoveryBias = bias;
+        steerScore(g, uri, &s, sound);
+        [g setScore:s of:uri];
+    }
+    [g rank];
+    for (NSString *uri in g.ranked) {
+        if (![eligible containsObject:uri] || !SGEchoPreviewFitsRotation(@[uri], g.info)) continue;
+        sg_set = nil;
+        sg_setAt = NSNotFound;
+        sg_setG = nil;
+        sg_lastG = g;
+        finishLocal(sg_generation, g, uri, @"live mood steering", nil);
+        if ([sg_pick[@"uri"] isEqual:uri]) sg_moodRankingIdentity = sg_pickIdentity;
+        return;
+    }
+}
+
+// A temporary pause is not the DJ switch. Cancel pending work and speech,
+// preserve the user's settings and only withdraw a verified automatic copy.
+void SGMixDJAlbumModeChanged(void) {
+    static BOOL paused;
+    BOOL active = SGAlbumModeActive();
+    if (active == paused) return;
+    paused = active;
+    SPTPlayerState *state = SGPlayerState();
+    SGEchoJourneyObserve(state);
+    if (!active) {
+        if (SGMixDJOn() && SGMixDJIsTrackURI(trackURIOf(state.track))) pickAfterSettle(trackURIOf(state.track));
+        return;
+    }
+    if (!SGHidden(SGKeyMixDJ)) return;
+    sg_generation++;
+    sg_noteGeneration++;
+    cancelSettle();
+    SGMixDJHush();
+    sg_pick = nil;
+    sg_pickIdentity = nil;
+    sg_handover = nil;
+    sg_retiredCopy = nil;
+    sg_set = nil;
+    sg_setAt = NSNotFound;
+    sg_setG = sg_lastG = nil;
+    if (sg_queuedEntry.length && [sg_queued[@"automatic"] boolValue] && !sg_movedDown &&
+        [sg_queued[@"uri"] isEqual:trackURIOf(nextOf(state))] && [sg_queuedEntry isEqual:entryOf(nextOf(state))] &&
+        !SGPlayerPlaybackIsRemote()) {
+        sg_retiredCopy = @{@"uri":sg_queued[@"uri"], @"uid":sg_queuedEntry};
+        retireOldPick(state);
+    }
+    sg_queued = nil;
+    sg_queuedEntry = nil;
+    setStage(SGMixDJStageIdle, nil);
+}
+
 @implementation SGMixDJWatcher
 // Every report: Spotify changes its songs to come (the pick going in, a mix refreshed, another context) without a
 // change of track.
 - (void)playerStateDidReport:(SPTPlayerState *)state {
+    SGMixDJAlbumModeChanged();
+    SGEchoJourneyObserve(state);
+    if (SGAlbumModeActive()) return;
     NSString *track = trackURIOf(state.track);
     if (sg_playingPick && [track isEqualToString:sg_playingPick]) {
         sg_playingLast = state;
         sg_reportedEntry = entryOf(state.track) ?: sg_reportedEntry;
         if (!sg_playingEntry) sg_playingEntry = sg_reportedEntry;
+        recordEchoStart(state);
     }
     // songStarted posts through setStage. A missing track or changed UID/metadata on the same URI bypasses it.
     if (sg_playingPick && (!track || [track isEqualToString:self.track]) && sg_reportedPlayingPick != SGMixDJPlayingPick())

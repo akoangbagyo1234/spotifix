@@ -18,7 +18,7 @@
 // AutoMix leases the cover slot above the pager during a mix. Native art shows once neither owner hides it.
 #import "Core/SGCore.h"
 #import "Core/SGPowerMode.h"
-#import "Redesigned/Kit/SGRModeFinish.h"
+#import "Shared/Player/SGPlayerClock.h"
 #import "Redesigned/Kit/SGRKit.h"
 #import "Shared/Gestures/GestureHold.h"
 #import "Shared/Haptics/Haptics.h"
@@ -613,7 +613,7 @@ void SGRPlayerRefreshCoverSpin(void) {
     UIApplication *app = UIApplication.sharedApplication;
     if (!sg_cdEnabled || sg_artworkInactive || (app && app.applicationState != UIApplicationStateActive)) return;
     SPTPlayerState *state = SGPlayerState();
-    BOOL showing = !sg_coverKeptHidden && !SGRPlayerCoverHidden() && state.isPlaying && !state.isPaused && SGRPlayerIsVisible();
+    BOOL showing = !sg_coverKeptHidden && !SGRPlayerCoverHidden() && SGPlayerClockRate(state) > 0 && SGRPlayerIsVisible();
     sg_lease.disc.playbackVisible = showing;
     for (UIView *tilt in sg_tilts) {
         SGRPlayerCoverCDView *cd = cdIn(tilt);
@@ -657,18 +657,112 @@ void SGRPlayerCoverStyleChanged(void) {
 static BOOL liveReceipt(SGRMixPage *page);
 static SGRMixPage *cellReceipt(UICollectionViewCell *cell);
 
-static NSString *pendingTrackMotion;
+// Only the last verified, centered still can ride out on a skip. The receipt
+// references its bitmap weakly. Retain the actual pixels only for a short handoff.
+static SGRMixPage *lastTrackPage;
+static __weak UIScrollView *lastTrackPager;
+static NSString *motionTrack, *motionUID, *previousTrack, *previousUID;
+static __weak UIScrollView *nativeTrackPager;
+static SGRCoverConfiguration *nativeArrival;
+static UIImage *outgoingTrackImage;
+static CFTimeInterval trackMotionDeadline, retiredPictureDeadline;
+static BOOL trackBackwards;
+
+static UIImage *presentedPicture(UIView *container) {
+    for (UIImageView *view in container.subviews) {
+        if ([view isKindOfClass:UIImageView.class] && [view conformsToProtocol:@protocol(SGAlbumCoverPresentation)] &&
+            !view.hidden && view.image) return view.image;
+    }
+    return nil;
+}
+
+static UIImage *trackPicture(SGRMixPage *page) {
+    return presentedPicture(page.cover) ?: presentedPicture(page.bitmap) ?: page.image;
+}
+
+// Encore can retire the visible cell before the state callback. At that point
+// the custom sleeve is still attached and the receipt still owns the bitmap.
+static void retiringTrackPage(SGRMixPage *page) {
+    if (page != lastTrackPage || trackMotionDeadline || !page.image || page.bitmap.image != page.image ||
+        !centeredCell(page.cell, lastTrackPager) || SGRPlayerPagerMoving(lastTrackPager) ||
+        sg_lease || sg_cdEnabled || sg_coverKeptHidden || SGRPlayerMotionOwnsSlot(page.cover) || SGRReduceMotion()) return;
+    outgoingTrackImage = trackPicture(page);
+    CFTimeInterval expiry = retiredPictureDeadline = CACurrentMediaTime() + SGRCrossfade;
+    dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(SGRCrossfade * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{
+        if (retiredPictureDeadline != expiry) return;
+        retiredPictureDeadline = 0;
+        outgoingTrackImage = nil;
+    });
+}
 
 void SGRPlayerCancelTrackMotion(void) {
-    pendingTrackMotion = nil;
-    SGRTrackMotion(nil, nil, NO);
+    trackMotionDeadline = retiredPictureDeadline = 0;
+    outgoingTrackImage = nil;
+    lastTrackPage = nil;
+    lastTrackPager = nil;
+    nativeTrackPager = nil;
+    nativeArrival = nil;
+    SGRSlideTrack(nil, nil, nil, NO, NO, SGRMotionReduced);
+}
+
+static void nativeTrackMove(UIScrollView *pager) {
+    SGRPlayerCancelTrackMotion();
+    nativeTrackPager = pager;
+}
+
+static BOOL nativeTrackHandled(NSString *uri, NSString *uid) {
+    UIScrollView *pager = nativeTrackPager;
+    if (!pager.window) return NO;
+    if (SGRPlayerPagerMoving(pager)) return YES;
+    SGRCoverConfiguration *arrival = nativeArrival;
+    if (!arrival) {
+        // The report may be the first callback after the last deceleration tick.
+        for (UIView *tilt in sg_tilts) {
+            UIView *cell = coverCellOf(tilt);
+            if (!centeredCell(cell, pager)) continue;
+            arrival = objc_getAssociatedObject(cell, &kConfiguration);
+            if (arrival) break;
+        }
+    }
+    return SGRTrackOccurrenceMatches(arrival.uri, arrival.uid, uri, uid);
 }
 
 static void showTrackMotion(SGRMixPage *page, UIScrollView *pager) {
-    if (!pendingTrackMotion || ![page.configuration.uri isEqual:pendingTrackMotion] || !centeredCell(page.cell, pager)) return;
-    pendingTrackMotion = nil;
-    if (sg_lease || sg_coverKeptHidden || SGRPlayerIsTransitioning() || SGRPlayerPagerMoving(pager) || SGRPlayerMotionShowing()) return;
-    SGRTrackMotion(page.cover.superview, SGRPlayerTrackMetadata(), YES);
+    if ((!trackMotionDeadline && lastTrackPage == page) ||
+        !SGRTrackOccurrenceMatches(page.configuration.uri, page.configuration.uid, motionTrack, motionUID) ||
+        !centeredCell(page.cell, pager)) return;
+    UIView *slot = page.cover, *tilt = slot.superview, *metadata = SGRPlayerTrackMetadata();
+    if (sg_lease || sg_cdEnabled || sg_coverKeptHidden || SGRPlayerIsTransitioning() || SGRPlayerPagerMoving(pager) ||
+        SGRPlayerMotionShowing() || SGRPlayerMotionOwnsSlot(slot) || !tilt.window || metadata.window != tilt.window) return;
+
+    BOOL samePager = lastTrackPager == pager;
+    BOOL sameCover = [lastTrackPage.writtenURL isEqual:page.writtenURL];
+    lastTrackPage = page;
+    lastTrackPager = pager;
+    if (!trackMotionDeadline) {
+        retiredPictureDeadline = 0;
+        outgoingTrackImage = nil;
+        return;
+    }
+    BOOL timely = CACurrentMediaTime() <= trackMotionDeadline;
+    trackMotionDeadline = 0;
+    UIImage *old = outgoingTrackImage;
+    outgoingTrackImage = nil;
+    if (!timely || !UIView.areAnimationsEnabled || SGRReduceMotion()) return;
+
+    CALayer *leaving = nil;
+    if (samePager && !sameCover && old.CGImage && old.CGImage != page.image.CGImage &&
+        !tilt.clipsToBounds && !CGRectIsEmpty(slot.frame)) {
+        leaving = [CALayer layer];
+        leaving.contents = (__bridge id)old.CGImage;
+        leaving.contentsGravity = kCAGravityResizeAspectFill;
+        leaving.frame = slot.frame;
+        leaving.cornerRadius = slot.layer.cornerRadius * slot.transform.a;
+        leaving.cornerCurve = slot.layer.cornerCurve;
+        leaving.masksToBounds = YES;
+    }
+    SGRSlideTrack(sameCover ? nil : tilt.layer, metadata.layer, leaving, trackBackwards,
+                  pager.effectiveUserInterfaceLayoutDirection == UIUserInterfaceLayoutDirectionRightToLeft, SGRCurrentMotion());
 }
 
 static BOOL publishReceipt(SGRMixPage *receipt) {
@@ -711,7 +805,7 @@ static void bindPlayerHost(void) {
     if (!coverActive()) return;
     UIScrollView *list = (UIScrollView *)SGRPlayerCoverList();
     UIScrollView *pager = list ?: coverPagerOf(settledHost);
-    if (SGRPlayerPagerMoving(pager)) SGRPlayerCancelTrackMotion();
+    if (SGRPlayerPagerMoving(pager)) nativeTrackMove(pager);
     if (pager.dragging || pager.decelerating) return;
     publishVerifiedNativeCover(pager);
     if (sg_cdEnabled && SGRPlayerPagerMoving(pager)) return;
@@ -730,13 +824,20 @@ static void bindPlayerHost(void) {
         settledHost = host;
     }
     SPTPlayerTrack *track = [configuredCell respondsToSelector:@selector(currentTrack)] ? [configuredCell currentTrack] : nil;
+    // State acknowledgement can trail the final layout of a native swipe.
+    // A cancelled swipe settles on the original item and claims no future skip.
+    if (pager && pager == nativeTrackPager && !nativeArrival && configuredCell && !SGRPlayerPagerMoving(pager)) {
+        SGRCoverConfiguration *arrival = objc_getAssociatedObject(configuredCell, &kConfiguration);
+        if (SGRTrackOccurrenceMatches(arrival.uri, arrival.uid, motionTrack, motionUID)) nativeTrackPager = nil;
+        else if (arrival.uri.length) nativeArrival = arrival;
+    }
     SGAlbumCoverBindHost(host, SGURIString(track.URI), SGTrackAlbumURI(track));
     if (host) SGRSetNowPlayingArtwork(host.image, nil, SGRArtworkQualityHigh);
 }
 
 %hook _TtC35NowPlaying_ContentLayerPlatformImpl24AccessibleCollectionView
 - (void)setContentOffset:(CGPoint)offset animated:(BOOL)animated {
-    if (animated && [settledHost isDescendantOfView:(UIView *)self]) SGRPlayerCancelTrackMotion();
+    if (animated && [settledHost isDescendantOfView:(UIView *)self]) nativeTrackMove((id)self);
     %orig;
     SGRPlayerRefreshCoverSpin();
 }
@@ -763,9 +864,6 @@ CGRect SGRPlayerCoverCDFrameIn(UIView *host, CFTimeInterval *phase) {
 
 CGFloat SGRPlayerCoverRadius(CGFloat displayedSide, BOOL thumbnail) {
     CGFloat scale = thumbnail ? 1 : SGRPlayerCoverScale();
-    SGVisualMode mode = SGCurrentVisualMode();
-    if (mode && displayedSide > 0 && (thumbnail || !sg_cdEnabled))
-        return SGRModeCoverRadiusFor(mode, displayedSide / scale) * scale;
     return thumbnail ? SGRRadiusCover : (SGRFocus() ? 8.0 : SGRRadiusArtwork) * scale;
 }
 
@@ -888,6 +986,7 @@ static BOOL matchesTrack(SGRCoverConfiguration *config, NSString *uri, NSString 
 static void clearReceipt(id cell) {
     SGRMixPage *page = objc_getAssociatedObject(cell, &kReceipt);
     if (!page) return;
+    retiringTrackPage(page);
     for (UIView *view = page.bitmap; view && view != cell; view = view.superview) {
         if (objc_getAssociatedObject(view, &kReceipt) == page)
             objc_setAssociatedObject(view, &kReceipt, nil, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
@@ -1132,7 +1231,7 @@ SGRArtworkLease *SGRPlayerAcquireArtwork(SGRMixPage *page, UIView *stage) {
             [lease.disc removeFromSuperview];
             return nil;
         }
-        lease.disc.playbackVisible = YES;
+        lease.disc.playbackVisible = SGPlayerClockRate(SGPlayerState()) > 0;
     }
     placeLease(lease, page.cell, objc_getAssociatedObject(page.cell, &kPageGeometry));
     stage.frame = lease.plate.bounds;
@@ -1378,7 +1477,6 @@ static void retirePlaceholderTilt(UIView *tilt) {
             if (!CGPointEqualToPoint(cover.center, center)) cover.center = center;
         }
         cover.layer.cornerRadius = saved.cornerRadius;
-        SGRModeRemoveReflection(cover);
         cover.layer.cornerCurve = saved.cornerCurve;
         cover.clipsToBounds = saved.clipsToBounds;
         objc_setAssociatedObject(cover, &kPlaceholderStyleKey, nil, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
@@ -1549,16 +1647,10 @@ static void retirePlaceholderTilt(UIView *tilt) {
     }
     SGRPlayerMotionCoverLaidOut(); // The square clip reads the final cover bounds.
 
-    if (SGCurrentVisualMode() && !placeholder && !cdIn(tilt)) SGRModeFinishCover(cover);
-    else {
-        SGRModeRemoveReflection(cover);
-        cover.layer.cornerRadius = !sg_cdEnabled && SGCurrentVisualMode() ? SGRModeCoverRadius(cover.bounds.size.width) :
-            (SGRFocus() ? 8.0 : SGRRadiusArtwork);
-        cover.layer.cornerCurve = kCACornerCurveContinuous;
-    }
+    cover.layer.cornerRadius = SGRFocus() ? 8.0 : SGRRadiusArtwork;
+    cover.layer.cornerCurve = kCACornerCurveContinuous;
     cover.clipsToBounds = YES;
     SGRShadowPlate *plate = SGRShadowPlateIn(tilt, &kPlateKey);
-    if (SGCurrentVisualMode() && plate.cornerRadius != cover.layer.cornerRadius) plate.cornerRadius = cover.layer.cornerRadius;
     plate.bounds = cover.bounds;
     plate.center = cover.center;
     if (sg_coverKeptHidden) [UIView performWithoutAnimation:^{ concealMorphTilt(tilt); }];
@@ -1793,9 +1885,45 @@ static void checkSlotSelection(UIView *parent) {
 }
 %end
 
-@implementation SGRPlayerArtworkWatcher {
-    NSString *_track;
+// Reports precede change callbacks and can also update history without a track
+// change. Read the previous occurrence before rebinding the current artwork.
+static void observeTrackMotion(SPTPlayerState *state) {
+    NSString *uri = SGURIString(state.track.URI), *uid = SGRPlayerTrackUID(state.track);
+    if ((uri || motionTrack) && !SGRTrackOccurrenceMatches(uri, uid, motionTrack, motionUID)) {
+        [sg_landedCover removeFromSuperview];
+        SGRMixPage *prior = lastTrackPage;
+        UIScrollView *priorPager = lastTrackPager;
+        BOOL stillMoving = trackMotionDeadline || [prior.cover.superview.layer animationForKey:@"retrine.track"];
+        UIImage *retired = retiredPictureDeadline >= CACurrentMediaTime() ? outgoingTrackImage : nil;
+        UIScrollView *pager = coverPagerOf(settledHost) ?: priorPager;
+        BOOL native = nativeTrackHandled(uri, uid);
+        SGRPlayerCancelTrackMotion();
+        if (!native && motionTrack && uri && coverActive() && !sg_lease && !sg_cdEnabled && !sg_coverKeptHidden &&
+            !SGRPlayerIsTransitioning() && SGRPlayerTrackMetadata().window && !SGRPlayerPagerMoving(pager)) {
+            trackBackwards = SGRTrackOccurrenceMatches(previousTrack, previousUID, uri, uid);
+            if (!stillMoving && priorPager.window &&
+                SGRTrackOccurrenceMatches(prior.configuration.uri, prior.configuration.uid, motionTrack, motionUID) &&
+                !SGRPlayerMotionShowing() && !SGRPlayerMotionOwnsSlot(prior.cover)) {
+                lastTrackPage = prior;
+                lastTrackPager = priorPager;
+                outgoingTrackImage = retired ?: (liveReceipt(prior) ? trackPicture(prior) : nil);
+            }
+            // A slow network response must never replay the old track over a new page.
+            CFTimeInterval deadline = trackMotionDeadline = CACurrentMediaTime() + SGRCrossfade;
+            dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(SGRCrossfade * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{
+                if (trackMotionDeadline == deadline) SGRPlayerCancelTrackMotion();
+            });
+        }
+        motionTrack = [uri copy];
+        motionUID = [uid copy];
+    } else if (!motionUID && uid) motionUID = [uid copy];
+    NSArray *history = [state respondsToSelector:@selector(reverse)] ? state.reverse : nil;
+    SPTPlayerTrack *previous = [history isKindOfClass:NSArray.class] ? history.lastObject : nil;
+    previousTrack = [previous respondsToSelector:@selector(URI)] ? SGURIString(previous.URI) : nil;
+    previousUID = SGRPlayerTrackUID(previous);
 }
+
+@implementation SGRPlayerArtworkWatcher
 
 - (instancetype)init {
     if (!(self = [super init])) return nil;
@@ -1804,10 +1932,12 @@ static void checkSlotSelection(UIView *parent) {
 }
 
 - (void)motionChanged:(NSNotification *)note {
+    if (SGRReduceMotion()) SGRPlayerCancelTrackMotion();
     if (coverActive()) scaleEveryCover(NO);
 }
 
 - (void)playerStateDidReport:(SPTPlayerState *)state {
+    observeTrackMotion(state);
     if (!coverActive()) return;
     bindPlayerHost();
     SGRPlayerRefreshCoverSpin();
@@ -1825,14 +1955,6 @@ static void checkSlotSelection(UIView *parent) {
 }
 
 - (void)playerStateDidChange:(SPTPlayerState *)state {
-    NSString *uri = SGURIString(state.track.URI);
-    if (![uri isEqual:_track]) {
-        [sg_landedCover removeFromSuperview];
-        SGRPlayerCancelTrackMotion();
-        if (_track && coverActive() && !sg_lease && !sg_coverKeptHidden && !SGRPlayerIsTransitioning() &&
-            SGRPlayerTrackMetadata().window && !SGRPlayerPagerMoving(coverPagerOf(settledHost))) pendingTrackMotion = uri;
-        _track = [uri copy];
-    }
     [self playerStateDidReport:state];
 }
 
@@ -1851,7 +1973,10 @@ static SGRPlayerArtworkWatcher *sg_artworkWatcher;
     sg_artworkWatcher = [SGRPlayerArtworkWatcher new];
     [NSNotificationCenter.defaultCenter addObserverForName:UIAccessibilityReduceMotionStatusDidChangeNotification object:nil queue:nil
         usingBlock:^(NSNotification *note) {
-            dispatch_async(dispatch_get_main_queue(), ^{ scaleEveryCover(YES); });
+            dispatch_async(dispatch_get_main_queue(), ^{
+                if (SGRReduceMotion()) SGRPlayerCancelTrackMotion();
+                scaleEveryCover(YES);
+            });
         }];
     for (NSString *name in @[UIApplicationWillResignActiveNotification, UIApplicationDidEnterBackgroundNotification, SGRNowPlayingArtworkWillResumeNotification, UIApplicationDidBecomeActiveNotification])
         [NSNotificationCenter.defaultCenter addObserverForName:name object:nil queue:NSOperationQueue.mainQueue usingBlock:^(NSNotification *note) {

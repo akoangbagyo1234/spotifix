@@ -89,9 +89,8 @@ extern NSNotificationName const SGRPlayerPhotoDidChangeNotification;
 // Lays black or the photo over the field while the background is one of them, and takes it away otherwise; the
 // field's layout calls it before the clip's (PlayerField.x).
 void SGRPlayerBackdropLaidOut(SGRArtworkField *field);
-// Whether black or a photo lies over the field.
+// Black, photo and mode wallpaper sit behind the track's artwork.
 BOOL SGRPlayerBackdropShowing(void);
-BOOL SGRPlayerCinemaShowing(void);
 // Optional page artwork for the compact transition. Owned by one morph.
 CALayer *SGRPlayerMorphBackdrop(UIView *container, CGFloat *feather);
 // The lyrics came or went: the photo takes a little more dim and a blur behind them.
@@ -206,15 +205,38 @@ void SGRPlayerMotionHeaderChanged(void);
 
 #pragma mark - the title (PlayerTitle.x)
 
+// Centering is opt-in. Side choices follow the reading direction, with
+// Add at the start and More at the end until the listener chooses otherwise.
+#define SGRKeyPlayerCenterTitle @"spotifyglass.redesign.player.centerTitle"
+#define SGRKeyPlayerTitleAddSide @"spotifyglass.redesign.player.titleAddSide"
+#define SGRKeyPlayerTitleMoreSide @"spotifyglass.redesign.player.titleMoreSide"
+
 // The title the redesign shows for a track, simplified or translated as the Lyrics page sets, and in
 // \`shownArtist\` the artist; the title as given while neither is on or nothing is in. Main thread.
 NSString *SGRShownTitle(NSString *trackID, NSString *title, NSString *artist, NSString **shownArtist);
 // Finds Spotify's title and artist labels in the information unit's view and has them show the title above, in the
 // Music app's type.
 void SGRShownTitleWatch(UIView *unit);
+// The extra space reserved inside the title row for balanced mode actions.
+// Keep it separate from the native inset measured in PlayerLyrics.
+static inline CGFloat SGRShownTitleInset(UIView *row) {
+    return [objc_getAssociatedObject(row, (const void *)SGRShownTitleWatch) doubleValue];
+}
 // The lyrics came or went (SGRPlayerLyricsChanged): the two labels take the type for it, 17 over 17 beside the
 // lyrics' thumbnail, 20 over 20 otherwise.
 void SGRShownTitleRestyle(void);
+// The outer information row can measure while a new stack margin is still
+// pending. Use the original leading edge saved on the title element in that
+// case. Neither a page slide nor the last requested margin belongs to Spotify.
+static inline CGFloat SGRShownTitleContentInset(UIView *row, UIView *element, BOOL rtl) {
+    UIView *stack = element.superview;
+    NSNumber *native = objc_getAssociatedObject(element, (const void *)SGRShownTitleRestyle);
+    CGFloat x;
+    if (native) x = rtl ? CGRectGetMaxX(stack.bounds) - native.doubleValue : CGRectGetMinX(stack.bounds) + native.doubleValue;
+    else x = element.center.x + (rtl ? 1 : -1) * (element.bounds.size.width / 2 + SGRShownTitleInset(stack));
+    if (stack != row) x = [stack convertPoint:CGPointMake(x, 0) toView:row].x;
+    return rtl ? CGRectGetMaxX(row.bounds) - x : x - CGRectGetMinX(row.bounds);
+}
 // The lyrics slide the title's arranged view `slide` points toward the row's trailing controls, 0 when they do not
 // (PlayerLyrics.x): the title, and its explicit mark, then end that much and a gap sooner.
 void SGRShownTitleSlide(CGFloat slide);
@@ -425,8 +447,7 @@ void SGRPlayerLookChanged(void);
 // Music app icons flipped: the Connect glyph is looked up again, the connected device's own with them on (PlayerFooter.x).
 void SGRPlayerMusicIconsChanged(void);
 
-// Shuffle and repeat left out of the controls (PlayerControls.x), each on its own switch under Hide on the player, the
-// way the Music app keeps them off its main controls. Off until switched on, read at launch. The buttons go by alpha
+// Shuffle and repeat can be hidden independently and swapped in the layout editor. Both start visible. They go by alpha
 // and keep their slots, so previous, play and next stay centered; with neither shown (both hidden, or a row Spotify
 // builds without them), in portrait, previous and next move out from play (PlayerControls.x, spreadSkips).
 #define SGRKeyPlayerHideShuffle @"spotifyglass.redesign.player.hideShuffle"
@@ -493,13 +514,13 @@ void SGRPlayerFieldMorphChanged(id morph, BOOL active);
 // opening morph, and ends at willDisappear. Moving or resizing a settled field also notifies.
 CGRect SGRSettledPlayerRect(UIWindow *window);
 FOUNDATION_EXPORT NSNotificationName const SGRPlayerVisibilityDidChangeNotification;
-@class SGRProgressClock;
+@class SGRProgressClock, SPTPlayerState;
 extern __thread __unsafe_unretained SGRProgressClock *SGRWritingProgress;
 BOOL SGRPlayerScrubOwns(UIView *output);
 void SGRProgressSliderWrote(UISlider *slider);
 void SGRProgressOutputMounted(UIView *view);
 void SGRProgressRailChanged(UISlider *slider, BOOL tracking);
-void SGRProgressPlaybackChanged(double seconds, double rate);
+void SGRProgressPlaybackChanged(SPTPlayerState *state);
 void SGRProgressVisibilityChanged(void);
 void SGRProgressControlsFaded(BOOL finished);
 void SGRPlayerInkHidden(BOOL hidden);

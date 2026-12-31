@@ -15,6 +15,7 @@
 #import "Settings/SGPageStyle.h"
 #import "Redesigned/Theme/SGRTheme.h"
 #import "Redesigned/Kit/SGRKit.h"
+#import "Shared/Fonts/Fonts.h"
 #import "Shared/Player/PlayerState.h"
 #import "Shared/Player/DJQueue.h"
 #import "Shared/AnimatedArtwork/SGAlbumCovers.h"
@@ -161,6 +162,16 @@ static UIFont *tightFont(UIFontTextStyle style) {
     UIFont *font = SGCategoryCappedFont(style, UIFontWeightRegular, UIContentSizeCategoryAccessibilityMedium);
     UIFontDescriptor *tight = [font.fontDescriptor fontDescriptorWithSymbolicTraits:font.fontDescriptor.symbolicTraits | UIFontDescriptorTraitTightLeading];
     return tight ? [UIFont fontWithDescriptor:tight size:0] : font;
+}
+
+static UIFont *queueEmphasis(UIFontTextStyle style, UIContentSizeCategory cap) {
+    return SGCategoryCappedFont(style, UIFontWeightSemibold, cap);
+}
+
+// A light app can have a dark player. The modal queue itself always sits on black.
+static SGRThemePalette *queueModePalette(BOOL embedded) {
+    SGRThemePalette *palette = SGCurrentVisualMode() ? SGRThemeForPage(@"player") : nil;
+    return embedded || palette.style == UIUserInterfaceStyleDark ? palette : nil;
 }
 
 static SGRPlayerQueueStyleKind sg_queueStyle;
@@ -326,6 +337,8 @@ static NSString *blendInto(SPTPlayerTrack *next) {
 @class SGRQueueTrackCell;
 @interface SGRPlayerQueueController : UITableViewController <SGPlayerStateObserver>
 - (void)bindMotionCell:(SGRQueueTrackCell *)cell;
+- (NSString *)positionForCell:(SGRQueueTrackCell *)cell;
+- (NSArray<UIAccessibilityCustomAction *> *)moveActionsForCell:(SGRQueueTrackCell *)cell;
 // In the two column player's side column, or the Music app's page in the player, rather than a sheet: nothing to close.
 @property (nonatomic) BOOL embedded;
 @property (nonatomic) BOOL fromBar;
@@ -364,6 +377,15 @@ static NSArray *reportKey(SPTPlayerState *state) {
 }
 
 #import "Redesigned/Player/PlayerQueueTrackCell.inc"
+
+// Only needed when setQueue reports a new revision inline but its tracks arrive later.
+@interface SGRQueueMoveFocus : NSObject
+@property (nonatomic, weak) UITableViewCell *source;
+@property (nonatomic, strong) SPTPlayerTrack *moving;
+@property (nonatomic, strong) NSIndexPath *destination;
+@end
+@implementation SGRQueueMoveFocus
+@end
 
 typedef NS_ENUM(NSUInteger, SGRQueueDragFinish) {
     SGRQueueDragEnd, SGRQueueDragCancel, SGRQueueDragReplaced, SGRQueueDragDisappear
@@ -404,6 +426,7 @@ typedef NS_ENUM(NSUInteger, SGRQueueDragFinish) {
     SGRQueueUpNextHeader *_upNext;
     // The sections as shown, and the blend into the first song to come.
     NSArray<SGRQueueGroup *> *_groups;
+    NSArray<NSNumber *> *_trackSources;
     NSString *_blendText;
     BOOL _placed;
     // The Music app's snapping between rest and History: where a drag started, and its tick.
@@ -453,6 +476,7 @@ typedef NS_ENUM(NSUInteger, SGRQueueDragFinish) {
     BOOL _collectingDrop;
     dispatch_block_t _heldRead;
     NSArray *(^_pendingMove)(id<SGRQueueSnapshot>);
+    SGRQueueMoveFocus *_moveFocus;
     BOOL _movedRow, _finishingDrop, _optimisticMove;
     id _dragSnapshot;
     NSIndexPath *_dragSource, *_dragDestination;
@@ -550,18 +574,20 @@ typedef NS_ENUM(NSUInteger, SGRQueueDragFinish) {
         table.editing = YES;
     }
     [self installSearch];
+    SGRThemePalette *palette = queueModePalette(self.embedded);
+    UIColor *secondary = palette.secondary ?: (self.embedded ? SGRSecondary() : SGRStockSecondary());
     _empty = [UILabel new];
     _empty.font = SGCategoryCappedFont(UIFontTextStyleBody, UIFontWeightRegular, UIContentSizeCategoryAccessibilityMedium);
-    _empty.textColor = self.embedded ? SGRSecondary() : SGRStockSecondary();
+    _empty.textColor = secondary;
     _empty.textAlignment = NSTextAlignmentCenter;
     _empty.numberOfLines = 0;
-    if (_musicStyle) {
+    if (_musicStyle && !palette) {
         // With nothing to come, a message as the Music app's queue shows one: in white at 0.45, under the toggles rather than over the middle of the list (placeEmpty).
         _empty.textColor = [UIColor colorWithWhite:1 alpha:kMusicEmptyAlpha];
     }
     _upNext = [[SGRQueueUpNextHeader alloc] initWithReuseIdentifier:nil];
-    if (!self.embedded) _upNext.title.textColor = SGRStockSecondary();
-    [_upNext.blend setInk:_upNext.title.textColor];
+    _upNext.title.textColor = palette.accent ?: secondary;
+    [_upNext.blend setInk:secondary];
     _covers = [NSCache new];
     [NSNotificationCenter.defaultCenter addObserver:self selector:@selector(coversChanged:) name:SGAlbumCoverChanged object:nil];
     _coming = [NSMutableDictionary dictionary];
@@ -621,7 +647,6 @@ typedef NS_ENUM(NSUInteger, SGRQueueDragFinish) {
 - (CGFloat)upNextHeight {
     UITableView *table = self.tableView;
     SGRQueueBlendView *blend = _upNext.blend;
-    _upNext.title.font = SGCategoryCappedFont(UIFontTextStyleHeadline, UIFontWeightSemibold, UIContentSizeCategoryAccessibilityMedium);
     BOOL showsBlend = blend.label.text.length > 0;
     blend.hidden = !showsBlend;
     if (UIEdgeInsetsEqualToEdgeInsets(blend.layoutMargins, UIEdgeInsetsZero)) blend.layoutMargins = table.layoutMargins;
@@ -637,6 +662,7 @@ typedef NS_ENUM(NSUInteger, SGRQueueDragFinish) {
 }
 
 - (void)suspendQueue {
+    _moveFocus = nil;
     if (_reordering) {
         [self finishReordering:SGRQueueDragDisappear];
         return;
@@ -844,9 +870,9 @@ typedef NS_ENUM(NSUInteger, SGRQueueDragFinish) {
 }
 
 - (void)presentGroupsRestoring:(dispatch_block_t)restore {
-    NSArray *signature = [self signature];
     // Rebuilt every time, so the rows hold the very objects Spotify reported last (a move hands them back).
     _groups = _musicStyle ? [self musicGroups] : [self sheetGroups];
+    NSArray *signature = [self signature];
     if (_query.length) [self filterGroups];
     [self reconcileArtwork:SGPlayerState() repaint:[_signature isEqual:signature]];
     if (![_signature isEqual:signature]) {
@@ -899,7 +925,7 @@ static char kCellBadgeKey;
 
 - (NSArray *)signature {
     return @[_query ?: @"", @(SGRExplicitBadgeStyleNow()), @(_showsHistory), _showsHistory ? signatureOf(_history) : @[], signatureOf(_current ? @[_current] : @[]),
-             signatureOf(_tracks), _musicStyle ? [self sourcesOf:_tracks] : @[], @(_musicStyle && (_optimisticMove || queueEditable(_snapshot, _reportPlayer)))];
+             signatureOf(_tracks), _trackSources ?: @[], @(_musicStyle && (_optimisticMove || queueEditable(_snapshot, _reportPlayer)))];
 }
 
 // The sheet's three sections: History, Now Playing and Up Next, the last under its own heading.
@@ -910,12 +936,6 @@ static char kCellBadgeKey;
     SGRQueueGroup *next = groupOf(nil, nil, _tracks, YES);
     next.upNext = YES;
     return _showsHistory ? @[history, now, next] : @[now, next];
-}
-
-- (NSArray<NSNumber *> *)sourcesOf:(NSArray<SPTPlayerTrack *> *)tracks {
-    NSMutableArray<NSNumber *> *sources = [NSMutableArray arrayWithCapacity:tracks.count];
-    for (SPTPlayerTrack *track in tracks) [sources addObject:@(sourceOf(track))];
-    return sources;
 }
 
 // The line under Continue Playing, where the Music app names what playing started from ("From " and the container's
@@ -950,6 +970,7 @@ static NSString *playingFrom(NSArray<SPTPlayerTrack *> *run) {
     [groups addObject:controls];
     BOOL context = NO;
     NSMutableArray<SPTPlayerTrack *> *run = nil;
+    NSMutableArray<NSNumber *> *sources = [NSMutableArray arrayWithCapacity:_tracks.count];
     SGRQueueSource runSource = SGRQueueSourceContext;
     for (SPTPlayerTrack *track in [_tracks arrayByAddingObject:(id)NSNull.null]) {
         BOOL end = track == (id)NSNull.null;
@@ -970,10 +991,12 @@ static NSString *playingFrom(NSArray<SPTPlayerTrack *> *run) {
             run = nil;
         }
         if (end) break;
+        [sources addObject:@(source)];
         if (!run) run = [NSMutableArray array];
         runSource = source;
         [run addObject:track];
     }
+    _trackSources = sources;
     return groups;
 }
 
@@ -994,6 +1017,7 @@ static NSString *playingFrom(NSArray<SPTPlayerTrack *> *run) {
 
 // A move given up on: the next read of its revision is Spotify's word on the queue and a write base again.
 - (void)releaseSubmission {
+    _moveFocus = nil;
     _submittedKey = nil;
     _submittedUntil = 0;
     _optimisticMove = NO;
@@ -1020,6 +1044,7 @@ static NSString *playingFrom(NSArray<SPTPlayerTrack *> *run) {
 }
 
 - (void)refreshQueue {
+    _moveFocus = nil;
     if (![self queueIsVisible]) {
         [self suspendQueue];
         return;
@@ -1097,7 +1122,19 @@ static NSString *playingFrom(NSArray<SPTPlayerTrack *> *run) {
         self->_fetchGeneration++;
         if (self->_reordering) {
             self->_heldRead = ^{ [weakSelf acceptQueue:queue]; };
-        } else [self acceptQueue:queue];
+        } else {
+            // Check ownership before reloading, while the original row can still have VoiceOver focus.
+            SGRQueueMoveFocus *focus = self->_moveFocus;
+            if (focus) {
+                UITableViewCell *source = focus.source;
+                NSIndexPath *path = source.window ? [self.tableView indexPathForCell:source] : nil;
+                if (!path || [self trackAt:path] != focus.moving || self->_search.isFirstResponder ||
+                    (UIAccessibilityIsVoiceOverRunning() && !source.accessibilityElementIsFocused)) focus = nil;
+            }
+            [self acceptQueue:queue];
+            if (focus && self->_reportedKey == reported && self->_snapshot == queue)
+                [self focusMoveTo:focus.destination confirming:focus.moving];
+        }
     } on:dispatch_get_main_queue()];
 }
 
@@ -1181,6 +1218,7 @@ static NSString *playingFrom(NSArray<SPTPlayerTrack *> *run) {
 }
 
 - (void)tableView:(UITableView *)table didSelectRowAtIndexPath:(NSIndexPath *)path {
+    _moveFocus = nil;
     [table deselectRowAtIndexPath:path animated:YES];
     SPTPlayerTrack *track = [self trackAt:path];
     SGRQueueGroup *group = [self groupAt:path.section];

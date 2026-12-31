@@ -10,9 +10,13 @@
 #import <objc/message.h>
 #import <objc/runtime.h>
 #import "Core/SGCore.h"
+#import "../shared/mode-color.h"
+#import "../player/mode-glass.h"
 #import "Headers/SPTPlayer.h"
 #import "Shared/Player/PlayerState.h"
 #import "Shared/Player/SongMenuHeader.h"
+#import "Shared/AutoMix/AutoMix.h"
+#import "Shared/AutoMix/AutoMixMark.h"
 #import "Shared/Player/PlayerSettings.h"
 #import "Shared/Lyrics/Lyrics.h"
 #import "Shared/LyricsSources/LyricsSources.h"
@@ -126,7 +130,11 @@ static MockTrack *gTrack;
 }
 @end
 
-// PlayerMenu.m external dependencies.
+// PlayerMenu.m external dependencies. The episode fixture has no music transition.
+BOOL SGAutoMixEditorAvailable(void) { return NO; }
+NSString *SGAutoMixEditorSubtitle(void) { return nil; }
+UIImage *SGAutoMixMark(CGFloat height) { return nil; }
+void SGAutoMixShowEditor(void) { HARNESS_FAIL(@"episode opened a music transition"); }
 SPTPlayerState *SGPlayerState(void) { return gState; }
 NSString *SGURIString(id uri) { return [uri isKindOfClass:NSString.class] ? uri : nil; }
 double SGPlayerSpeed(void) { return 1.0; }
@@ -149,6 +157,7 @@ BOOL SGPlayerMenuIsPlayers(UIViewController *menu) { classified = YES; return pl
 BOOL SGLocalFileIs(NSString *uri) { return NO; }
 NSDictionary *SGLocalFileInfo(NSString *uri) { return nil; }
 @interface SGSongMenuModel : NSObject @end
+void SGMixCompatibilityInstall(UIViewController *sheet, UITableView *table, NSString *candidate) {}
 @implementation SGSongMenuModel
 + (id)model:(id)sheet { return nil; }
 @end
@@ -170,6 +179,8 @@ NSNotificationName const SGKaraokeLinesKeptNotification = @"ch.karaoke";
 NSNotificationName const SGLyricsTranslationSettingsDidChangeNotification = @"ch.trSettings";
 NSNotificationName const SGLyricsTranslationDidChangeNotification = @"ch.trChanged";
 NSNotificationName const SGPlayerSpeedDidChangeNotification = @"ch.speed";
+NSNotificationName const SGRPlayerVisibilityDidChangeNotification = @"ch.playerVisibility";
+BOOL SGRPlayerLandscapeCovers(UIWindow *window) { return NO; }
 NSNotificationName const SGLyricsOffersDidChangeNotification = @"ch.offers";
 NSNotificationName const SGLyricsOffsetsDidChangeNotification = @"ch.offsets";
 NSNotificationName const SGLyricsTranslationSavedNotification = @"ch.trSaved";
@@ -209,6 +220,12 @@ NSString *SGLyricsPiPMenuTitle(void) { return @"PiP"; }
 void SGLyricsPiPToggle(UIView *from) {}
 UIMenu *SGRLyricsStyleMenu(NSString *title) { return [UIMenu menuWithTitle:title ?: @"" children:@[]]; }
 void SGRPlayerShowQueue(UIView *from, BOOL fromBar) {}
+void SGShowListeningTools(void) {}
+UIMenu *SGLibrarySongMenu(NSString *uri) { return nil; }
+UIAction *SGLibraryPageAction(NSString *uri, void (^selected)(dispatch_block_t)) { return nil; }
+void SGBookmarkNow(void) {}
+UIMenuElement *SGSongSnoozeMenu(void) { return nil; }
+UIAction *SGRImmersiveAction(UIView *source) { return nil; }
 void SGAlbumQueueInstall(UIViewController *menu) {}
 void SGArtistProfileInstall(UIViewController *menu) {}
 void SGFolderMenuInstall(UIViewController *menu) {}
@@ -1426,6 +1443,7 @@ static void runChecks(UIWindowScene *scene) {
     id previous = [defaults objectForKey:SGKeySongMenuAlbum];
     SGSetEnabled(SGKeySongMenuAlbum, YES);
     check(!buildMenuForMoreButton(moreBtn).title.length, @"episode keeps its untitled menu even with album metadata");
+    check(!findAction(buildMenuForMoreButton(moreBtn).children, @"lyricsLine"), @"episodes omit Lyrics Line");
     gTrack.mockURI = @"spotify:playlist:37i9dQZF1F5p3rmiWPIYgZ?track=spotify:track:0VjIjW4GlUZAMYd2vXMi3b";
     check(!buildMenuForMoreButton(moreBtn).title.length, @"track inside playlist query is not a song menu");
     gTrack.mockURI = @"spotify:track:0VjIjW4GlUZAMYd2vXMi3b?context=spotify:playlist:37i9dQZF1F5p3rmiWPIYgZ&rowId=abc";
@@ -1434,6 +1452,14 @@ static void runChecks(UIWindowScene *scene) {
     [defaults setObject:legacyVideo forKey:SGRKeyPlayerMenuLayout];
     UITableViewController *videoEditor = editor();
     UIMenu *videoMenu = buildMenuForMoreButton(moreBtn);
+    SGSetEnabled(SGRKeyPlayerLyricLine, NO);
+    UIAction *lineOff = findAction(buildMenuForMoreButton(moreBtn).children, @"lyricsLine");
+    check([lineOff.subtitle isEqual:@"Off"], @"song menu reads Lyrics Line from player settings");
+    invokeAction(lineOff);
+    UIAction *lineOn = findAction(buildMenuForMoreButton(moreBtn).children, @"lyricsLine");
+    check(SGRPlayerLyricLineOn() && [lineOn.subtitle isEqual:@"On"], @"Lyrics Line turns on without restarting");
+    invokeAction(lineOn);
+    check(!SGRPlayerLyricLineOn(), @"Lyrics Line turns off without restarting");
     UIMenu *videoMore = findSubmenu(videoMenu.children, @"More");
     check([editorTitles(videoEditor, 1) isEqual:@[@"Music Video", @"Background"]] &&
           [[defaults dictionaryForKey:SGRKeyPlayerMenuLayout] isEqual:legacyVideo] &&

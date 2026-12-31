@@ -5,6 +5,7 @@
 // is a mock the harness drives: SGRHarnessSetTrack reports a track change to every observer.
 #import <UIKit/UIKit.h>
 #import <objc/runtime.h>
+#import "../shared/no-profile-storage.h"
 #import "Shared/Lyrics/Lyrics.h"
 #import "Headers/SPTPlayer.h"
 #import "Shared/Player/PlayerState.h"
@@ -33,7 +34,6 @@ NSUInteger SGSleepTimerRevision(void) { return 0; }
 void SGSleepTimerAdd(NSTimeInterval seconds) {}
 NSDate *SGSleepTimerEnd(void) { return nil; }
 void SGSetSleepTimer(SGSleepTimerMode mode, NSTimeInterval seconds) {}
-void SGSleepTimerAdd(NSTimeInterval seconds) {}
 
 #pragma mark - LyricsSettings.m's lyrics sources and Pixie lyrics queue
 
@@ -129,12 +129,16 @@ void SGRHarnessClearTrack(void) {
     for (id<SGPlayerStateObserver> observer in sg_observers.allObjects) [observer playerStateDidChange:nil];
 }
 
+void SGRHarnessReportOnly(void) {
+    for (id<SGPlayerStateObserver> observer in sg_observers.allObjects)
+        if ([observer respondsToSelector:@selector(playerStateDidReport:)]) [observer playerStateDidReport:sg_state];
+}
+
 void SGRHarnessReportAlbum(NSString *uri) {
     NSMutableDictionary *metadata = sg_state.track.metadata.mutableCopy;
     metadata[@"album_uri"] = uri;
     [sg_state.track setValue:metadata forKey:@"metadata"];
-    for (id<SGPlayerStateObserver> observer in sg_observers.allObjects)
-        if ([observer respondsToSelector:@selector(playerStateDidReport:)]) [observer playerStateDidReport:sg_state];
+    SGRHarnessReportOnly();
 }
 
 static id<SGPlayerStateObserver> firstTrackObserver;
@@ -175,6 +179,7 @@ void SGRHarnessSetTrack(NSString *uri, NSString *imageURI, BOOL paused) {
     [state setValue:track forKey:@"track"];
     [state setValue:@(paused) forKey:@"isPaused"];
     [state setValue:@(!paused) forKey:@"isPlaying"];
+    [state setValue:@1 forKey:@"playbackSpeed"];
     if (settings) {
         [state setValue:@75 forKey:@"position"];
         [state setValue:@240 forKey:@"duration"];
@@ -275,6 +280,9 @@ BOOL SGKaraokeLookupEnded(NSString *trackID) { return trackID != nil; }
 BOOL SGLyricsPlaybackRequestsActive(void) { return NO; }
 NSNotificationName const SGLyricsPlaybackRequestsDidIdleNotification = @"harness.lyrics.idle";
 // No player, but for the settings and automix scenarios, whose recorder counts the commands sent to it.
+UIMenuElement *SGLyricsPracticeMenu(NSString *track, NSArray<SGKaraokeLine *> *lines) { return nil; }
+void SGPrepareFavouriteLyrics(void) {}
+UIAccessibilityCustomAction *SGFavouriteLyricAction(NSString *track, NSString *key, NSString *text, SGKaraokeLine *line) { return nil; }
 id SGKaraokePlayer(void) {
     const char *scenario = getenv("HARNESS_SCENARIO");
     return scenario && (!strcmp(scenario, "settings") || !strcmp(scenario, "automix")) ? playerRecorder() : nil;
@@ -411,6 +419,8 @@ BOOL SGLyricsPinIsAlsong(NSString *trackID) { return NO; }
 NSString *const SGImportedLRCKey = @"importedLRC";
 NSArray<NSString *> *SGImportedLRCFiles(void) { return @[]; }
 UIViewController *SGImportedLRCPage(void) { return nil; }
+UIViewController *SGFavouriteLyricsPage(void) { return nil; }
+UIViewController *SGSavedLyricsSearchPage(void) { return nil; }
 SGLyricsAsk SGImportedLRCAsk = ^(SGLyricsQuery *query, void (^done)(SGLyricsResult *result)) { if (done) done(nil); };
 NSDictionary<NSString *, id> *SGLocalFileInfo(NSString *uri) { return nil; }
 
@@ -529,8 +539,8 @@ NSString *SGSingModelSizeText(void) { return @""; }
 void SGSingDownloadModel(void) {}
 void SGSingCancelModelDownload(void) {}
 
-// MotionSources.m: the default order, Canvas then Apple Music, over the catalog the harness builds. No
-// Canvas service: a track whose metadata names no Canvas goes to Apple Music.
+// This fixture models a saved Canvas-first order. Without a Canvas service,
+// a track with no Canvas in its metadata falls back to Apple Music.
 #import "Shared/AnimatedArtwork/AnimatedArtwork.h"
 NSArray<NSString *> *SGMotionSourceOrder(void) { return @[@"canvas", @"applemusic"]; }
 NSURL *SGMotionCanvasIn(NSDictionary *metadata) {
@@ -570,7 +580,12 @@ void SGMotionClipFor(NSString *uri, NSURL *canvas, NSString *artist, NSString *a
         return;
     }
     if (!canvas) { apple(); return; }
-    SGMotionFile(canvas, ^(NSURL *file) { if (file) done(file, @"canvas"); else apple(); });
+    // main.m serves both fixture types through the same local video transport.
+    // Square album covers and the 3:4 mirror case both exercise Apple artwork.
+    BOOL albumFixture = [canvas.path hasPrefix:@"/square-"] ||
+        [NSProcessInfo.processInfo.environment[@"HARNESS_SCENARIO"] isEqual:@"motion-mirror"];
+    NSString *source = albumFixture ? SGArtworkApple : SGArtworkCanvas;
+    SGMotionFile(canvas, ^(NSURL *file) { if (file) done(file, source); else apple(); });
 }
 // The Artwork sources row as a link to nowhere, so the Player page's rows under the card can be counted.
 #import "Settings/SGModPage.h"

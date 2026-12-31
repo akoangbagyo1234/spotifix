@@ -7,8 +7,9 @@
 #import "Redesigned/ArtworkStudio/SGRArtworkStudio.h"
 #import "Shared/AnimatedArtwork/AnimatedArtwork.h"
 #import "Shared/AnimatedArtwork/SGFanart.h"
+#import "Shared/AnimatedArtwork/SGMarkProvider.h"
 #import "Shared/AnimatedArtwork/SGAlbumCovers.h"
-#import "Shared/AnimatedArtwork/SGArtistLogos.h"
+#import "Shared/AnimatedArtwork/SGMarks.h"
 #import "Shared/ArtistProfile/SGArtistProfileStore.h"
 #import "Shared/ListeningStats/ListeningStats.h"
 #import "Shared/AutoMix/AutoMix.h"
@@ -67,6 +68,8 @@ static void confirmClearKeychain(void) {
         cleared &= SGSpicyLyricsForgetKey();
         cleared &= SGDeezerForgetKey();
         cleared &= SGFanartSaveKey(nil);
+        cleared &= SGMarkSaveAudioKey(nil);
+        cleared &= SGMarkSaveAppleToken(nil);
         BOOL networkCleared = SGWGForgetAllCredentials();
         cleared &= networkCleared;
         BOOL restart = NO;
@@ -126,7 +129,7 @@ static SGModRow *artistLogoStorage(void) {
     void (^measure)(void) = ^{
         NSUInteger generation = ++measurement;
         size = SGL(@"settings.artwork_clear.calculating", @"Calculating…");
-        dispatch_async(dispatch_get_global_queue(QOS_CLASS_UTILITY, 0), ^{
+        dispatch_async(SGMarkQueue(), ^{
             NSString *value = artistLogoUsage();
             dispatch_async(dispatch_get_main_queue(), ^{ if (measurement == generation) size = value; });
         });
@@ -138,8 +141,9 @@ static SGModRow *artistLogoStorage(void) {
         [alert addAction:[UIAlertAction actionWithTitle:SGL(@"common.cancel", @"Cancel") style:UIAlertActionStyleCancel handler:nil]];
         [alert addAction:[UIAlertAction actionWithTitle:SGL(@"settings.mod.storage.covers.remove", @"Remove all")
             style:UIAlertActionStyleDestructive handler:^(UIAlertAction *action) {
-                dispatch_async(dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^{
+                dispatch_async(SGMarkQueue(), ^{
                     NSString *message = clearArtistLogos();
+                    SGMarkSourcesChanged();
                     dispatch_async(dispatch_get_main_queue(), ^{
                         measure();
                         SGPresentInformation(SGTopController(), title, message);
@@ -268,6 +272,7 @@ SGModPage *SGStoragePage(void) {
     // The height last laid out, and what it was laid out for.
     CGFloat _fitHeight, _fitWidth, _fitInset;
     UIFont *_fitFont;
+    BOOL _fitRTL;
 }
 
 - (instancetype)initWithBuild:(NSString *)build {
@@ -277,27 +282,33 @@ SGModPage *SGStoragePage(void) {
     [self addSubview:_logo];
     _name = [UILabel new];
     _name.text = @"Spotifix";
-    _name.textColor = UIColor.whiteColor;
     // It grows with the text size, and shrinks rather than lose its end on a narrow screen.
     _name.adjustsFontSizeToFitWidth = YES;
     _name.minimumScaleFactor = 0.6;
     [self addSubview:_name];
     _build = [UILabel new];
     _build.text = build;
-    _build.textColor = SGQuietText();
     _build.numberOfLines = 0;
     [self addSubview:_build];
     self.isAccessibilityElement = YES;
     self.accessibilityLabel = [NSString stringWithFormat:@"Spotifix. %@", build];
     self.accessibilityTraits = UIAccessibilityTraitStaticText | UIAccessibilityTraitHeader;
+    [NSNotificationCenter.defaultCenter addObserver:self selector:@selector(updateColors:) name:SGPageThemeDidChange object:nil];
+    [self updateColors:nil];
     return self;
+}
+
+- (void)updateColors:(NSNotification *)note {
+    _name.textColor = SGPagePrimary();
+    _build.textColor = SGQuietText();
 }
 
 - (CGFloat)layoutForWidth:(CGFloat)width inset:(CGFloat)inset {
     // The title's font is made again at another text size, and once Spotify's typeface is there: with the width and
     // the inset, everything the layout depends on. A table lays out at every frame of a scroll.
     UIFont *title = SGTitleFont();
-    if (_fitHeight > 0 && _fitWidth == width && _fitInset == inset && _fitFont == title) return _fitHeight;
+    BOOL rightToLeft = self.effectiveUserInterfaceLayoutDirection == UIUserInterfaceLayoutDirectionRightToLeft;
+    if (_fitHeight > 0 && _fitWidth == width && _fitInset == inset && _fitFont == title && _fitRTL == rightToLeft) return _fitHeight;
     _name.font = SGBrandDisplayFont(25, UIFontTextStyleTitle2);
     _build.font = SGStatusFont();
     const CGFloat top = 12, bottom = 10, gap = 12, textGap = 3;
@@ -311,7 +322,6 @@ SGModPage *SGStoragePage(void) {
     // The words centered beside the logo; once larger text makes them the taller, the logo keeps to the name's line.
     CGFloat textY = top + (height - textHeight) / 2;
     CGFloat logoY = textHeight > logo.height ? top + MAX(0, (nameHeight - logo.height) / 2) : top;
-    BOOL rightToLeft = self.effectiveUserInterfaceLayoutDirection == UIUserInterfaceLayoutDirectionRightToLeft;
     _logo.frame = CGRectMake(rightToLeft ? width - inset - logo.width : inset, logoY, logo.width, logo.height);
     CGFloat textX = rightToLeft ? inset : inset + lead;
     _name.frame = CGRectMake(textX, textY, textWidth, nameHeight);
@@ -320,6 +330,7 @@ SGModPage *SGStoragePage(void) {
     _fitWidth = width;
     _fitInset = inset;
     _fitFont = title;
+    _fitRTL = rightToLeft;
     return _fitHeight;
 }
 @end

@@ -22,18 +22,18 @@
 // trees/continuous/2.txt 2026-09-20). So the paint comes off every cell of the page, the Kit's way, and
 // only the row below is a row.
 #import "Core/SGCore.h"
-#import "Redesigned/Kit/SGRModeFinish.h"
 #import "Redesigned/Kit/SGRAnimatedCovers.h"
 #import "Redesigned/Kit/SGRKit.h"
 #import "Redesigned/Kit/SGRPress.h"
 #import "Playlist.h"
 #import "Redesigned/Kit/SGRFocus.h"
 #import "Redesigned/Kit/SGRPlayingBarsView.h"
+#import "Redesigned/Theme/SGRTheme.h"
 
 // Under the text rather than the whole row, as the Music app draws it; the trailing end clears the page margin.
 static const CGFloat kHairline = 0.5, kHairlineGap = 12;
 
-static char kRowKey, kTrackRowKey, kArtKey, kArtHolderKey, kSubtitleKey, kLineKey, kToolbarKey, kTitleKey;
+static char kRowKey, kArtKey, kArtHolderKey, kSubtitleKey, kLineKey, kToolbarKey, kTitleKey, kMenuKey;
 
 // Whether the curation pills close up (SGRKeyPlaylistHideCuration), read at launch.
 static BOOL sg_hideCuration;
@@ -45,21 +45,23 @@ static void clearSurface(UIView *view) {
 
 // `leading`: how far in from the row's leading edge the line starts; it ends SGRSideMargin short of the trailing edge,
 // both mirrored right to left.
-static void applyHairline(UIView *row, CGFloat leading, BOOL rtl) {
-    CALayer *line = objc_getAssociatedObject(row, &kLineKey);
+static void applyHairline(UIView *cell, UIView *row, CGFloat leading, BOOL rtl) {
+    CALayer *line = objc_getAssociatedObject(cell, &kLineKey);
     if (!line) {
         line = [CALayer layer];
         line.zPosition = 1;
-        objc_setAssociatedObject(row, &kLineKey, line, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
+        objc_setAssociatedObject(cell, &kLineKey, line, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
     }
-    line.backgroundColor = SGRHairline().CGColor;
-    if (line.superlayer != row.layer) [row.layer addSublayer:line];
+    CGColorRef color = SGRHairline().CGColor;
     CGRect bounds = row.bounds;
     CGFloat width = MAX(0, bounds.size.width - leading - SGRSideMargin);
     CGRect frame = CGRectMake(rtl ? SGRSideMargin : leading, bounds.size.height - kHairline, width, kHairline);
-    if (CGRectEqualToRect(line.frame, frame)) return;
+    BOOL recolor = !line.backgroundColor || !CGColorEqualToColor(line.backgroundColor, color);
+    if (!recolor && line.superlayer == row.layer && CGRectEqualToRect(line.frame, frame)) return;
     [CATransaction begin];
     [CATransaction setDisableActions:YES];
+    if (recolor) line.backgroundColor = color;
+    if (line.superlayer != row.layer) [row.layer addSublayer:line];
     line.frame = frame;
     [CATransaction commit];
 }
@@ -74,18 +76,28 @@ static UIView *artHolderIn(UIView *row) {
 
 // A playlist's row is an Encore.ListRow; the songs liked by one artist have a Track.Row of the same kit.
 static UIView *rowIn(UIView *cell) {
-    return SGRFindByIdentifier(cell, @"Encore.ListRow", &kRowKey) ?: SGRFindByIdentifier(cell, @"Track.Row", &kTrackRowKey);
+    return SGFindRemembered(cell, &kRowKey, ^BOOL(UIView *view) {
+        NSString *name = view.accessibilityIdentifier;
+        return [name isEqual:@"Encore.ListRow"] || [name isEqual:@"Track.Row"];
+    });
 }
 
-static void resetRowCover(UIView *cell) {
-    if (!SGCurrentVisualMode()) return;
-    UIView *row = rowIn(cell);
-    if (row) SGRModeRemoveReflection(SGRFindByIdentifier(row, @"Encore.ImageView", &kArtKey) ?: artHolderIn(row));
+// rowIn caches only successful matches, including in Focus where there's no line.
+// Other pages use the same swipeable cell and own their own press feedback.
+static void clearPaint(UIView *cell) {
+    if (!objc_getAssociatedObject(cell, &kRowKey)) return;
+    [(CALayer *)objc_getAssociatedObject(cell, &kLineKey) removeFromSuperlayer];
+    objc_setAssociatedObject(cell, &kLineKey, nil, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
+    objc_setAssociatedObject(cell, &kRowKey, nil, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
+    SGRPressRow(cell, NO);
 }
 
 @interface SGRPlaylistTextFit : NSObject
 @property(nonatomic, weak) UILabel *label;
 @property(nonatomic) CGRect original, fitted;
+@property(nonatomic) BOOL ownsFrame, ownsBreak;
+@property(nonatomic) NSLineBreakMode originalBreak;
+@property(nonatomic, strong) UIColor *originalColor, *appliedColor;
 @end
 @implementation SGRPlaylistTextFit
 @end
@@ -95,8 +107,19 @@ static char kTitleFit, kSubtitleFit;
 static void restoreFit(UIView *cell, const void *key) {
     SGRPlaylistTextFit *fit = objc_getAssociatedObject(cell, key);
     if (!fit) return;
-    if (CGRectEqualToRect(fit.label.frame, fit.fitted)) fit.label.frame = fit.original;
+    UILabel *label = fit.label;
+    if (fit.ownsFrame && CGRectEqualToRect(label.frame, fit.fitted)) label.frame = fit.original;
+    if (fit.ownsBreak && label.lineBreakMode == NSLineBreakByTruncatingTail) label.lineBreakMode = fit.originalBreak;
+    if (fit.appliedColor && [label.textColor isEqual:fit.appliedColor]) label.textColor = fit.originalColor;
     objc_setAssociatedObject(cell, key, nil, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
+}
+
+static void clearPlaylistRow(UIView *cell) {
+    clearPaint(cell);
+    restoreFit(cell, &kTitleFit);
+    restoreFit(cell, &kSubtitleFit);
+    SGRFieldForgetTrack(cell);
+    SGRForgetBarsRow(cell, SGRBarsPlaylist);
 }
 
 static UILabel *fitLabel(UIView *row, UIView *line) {
@@ -110,12 +133,28 @@ static UILabel *fitLabel(UIView *row, UIView *line) {
     return label && CGAffineTransformIsIdentity(label.transform) ? label : nil;
 }
 
+// The stock subtitle has two fixed inks. A theme supplies its own live color.
+static UIColor *playlistSecondary(void) {
+    if (SGRThemeEnabled()) return SGRThemeForPage(@"detail").secondary ?: SGRSecondary();
+    static UIColor *stock[2];
+    NSUInteger index = SGRIncreaseContrast() ? 1 : 0;
+    return stock[index] ?: (stock[index] = SGRSecondary());
+}
+
 static void fitLine(UIView *cell, const void *key, UIView *row, UILabel *label, CGFloat leading, CGFloat end,
                     BOOL rtl, UIView *const __strong *marks, NSUInteger count) {
-    if (label.numberOfLines == 1 && label.lineBreakMode != NSLineBreakByTruncatingTail)
-        label.lineBreakMode = NSLineBreakByTruncatingTail;
-    if (key == &kSubtitleFit && ![label.textColor isEqual:SGRSecondary()]) label.textColor = SGRSecondary();
-    CGRect box = [label convertRect:label.bounds toView:row];
+    SGRPlaylistTextFit *fit = objc_getAssociatedObject(cell, key);
+    if (fit && fit.label != label) {
+        restoreFit(cell, key);
+        fit = nil;
+    }
+    if (!label) return;
+    // Refit from Spotify's last frame without toggling back to it first. A
+    // replacement label or an actual native resize starts a fresh measure.
+    CGRect frame = label.frame;
+    BOOL fittedBefore = fit.ownsFrame && CGRectEqualToRect(frame, fit.fitted);
+    CGRect original = fittedBefore ? fit.original : frame;
+    CGRect box = [label.superview convertRect:original toView:row];
     CGFloat width = row.bounds.size.width;
     CGFloat start = rtl ? width - CGRectGetMaxX(box) : CGRectGetMinX(box);
     CGFloat stop = start + box.size.width;
@@ -129,26 +168,67 @@ static void fitLine(UIView *cell, const void *key, UIView *row, UILabel *label, 
         else end = MIN(end, edge - SGRGrid / 2);
     }
     CGFloat from = MAX(start, leading), to = MIN(stop, end);
-    if ((from == start && to == stop) || to <= from) return;
+    BOOL resize = to > from && (from != start || to != stop);
+    BOOL single = label.numberOfLines == 1;
+    NSLineBreakMode currentBreak = label.lineBreakMode;
+    BOOL truncate = single && currentBreak != NSLineBreakByTruncatingTail;
+    UIColor *secondary = key == &kSubtitleFit ? playlistSecondary() : nil;
+    UIColor *currentColor = secondary ? label.textColor : nil;
+    BOOL recolor = secondary && ![currentColor isEqual:secondary];
+    if (!fit) {
+        if (!resize && !truncate && !recolor) return;
+        fit = [SGRPlaylistTextFit new];
+        fit.label = label;
+        objc_setAssociatedObject(cell, key, fit, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
+    }
+    // A native rebind can change just one property, even without a resize.
+    // Keep each latest native value separate from the last value we wrote.
+    if (truncate) {
+        fit.originalBreak = currentBreak;
+        fit.ownsBreak = YES;
+        label.lineBreakMode = NSLineBreakByTruncatingTail;
+    } else if (!single && fit.ownsBreak) {
+        if (currentBreak == NSLineBreakByTruncatingTail) label.lineBreakMode = fit.originalBreak;
+        fit.ownsBreak = NO;
+    }
+    if (fit.appliedColor && ![currentColor isEqual:fit.appliedColor]) {
+        fit.originalColor = nil;
+        fit.appliedColor = nil;
+    }
+    if (recolor) {
+        if (!fit.appliedColor) fit.originalColor = currentColor;
+        fit.appliedColor = secondary;
+        label.textColor = secondary;
+    }
+    if (!resize) {
+        if (fittedBefore) label.frame = original;
+        if (fit.ownsFrame) fit.ownsFrame = NO;
+        return;
+    }
     box.origin.x = rtl ? width - to : from;
     box.size.width = to - from;
-    SGRPlaylistTextFit *fit = [SGRPlaylistTextFit new];
-    fit.label = label;
-    fit.original = label.frame;
-    label.frame = [row convertRect:box toView:label.superview];
+    CGRect fitted = [row convertRect:box toView:label.superview];
+    if (fittedBefore && CGRectEqualToRect(frame, fitted)) return;
+    fit.original = original;
+    if (!CGRectEqualToRect(frame, fitted)) label.frame = fitted;
     fit.fitted = label.frame;
-    objc_setAssociatedObject(cell, key, fit, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
+    fit.ownsFrame = YES;
 }
 
+static void updateBars(UIView *cell, UIView *row, UIView *title, UIView *art, UIView *wrapper);
+
 // YES when the cell holds a track row.
-static BOOL applyRow(UIView *cell) {
-    restoreFit(cell, &kTitleFit);
-    restoreFit(cell, &kSubtitleFit);
+static BOOL applyRow(UIView *cell, BOOL track) {
     clearSurface(cell);
     UIView *row = rowIn(cell);
-    // The Music app's highlight under the finger (SGRPress.h), on the rows only: not the pills or a heading.
-    SGRPressRow(cell, row != nil);
-    if (!row) return NO;
+    if (!row) {
+        restoreFit(cell, &kTitleFit);
+        restoreFit(cell, &kSubtitleFit);
+        updateBars(cell, nil, nil, nil, nil);
+        clearPaint(cell);
+        return NO;
+    }
+    SGRPressRow(cell, YES);
     clearSurface(row);
 
     // From the leading edge: right to left the artwork is on the right and the text ends at its left edge.
@@ -157,8 +237,7 @@ static BOOL applyRow(UIView *cell) {
     UIView *art = SGRFindByIdentifier(row, @"Encore.ImageView", &kArtKey) ?: artHolderIn(row);
     if (art) {
         CGFloat radius = SGRFocus() ? 5 : SGRRadiusThumb;
-        if (SGCurrentVisualMode()) SGRModeFinishCover(art);
-        else if (art.layer.cornerRadius != radius) {
+        if (art.layer.cornerRadius != radius) {
             art.layer.cornerRadius = radius;
             art.layer.cornerCurve = kCACornerCurveContinuous;
             art.clipsToBounds = YES;
@@ -169,7 +248,7 @@ static BOOL applyRow(UIView *cell) {
 
     UIView *subtitle = SGRFindByIdentifier(row, @"Track.Row.Content.Subtitle", &kSubtitleKey);
     UIView *title = SGRFindByIdentifier(row, @"Track.Row.Content.Title", &kTitleKey);
-    UIView *menu = SGRFindByIdentifier(row, @"Components.UI.ContextMenuButton*", NULL);
+    UIView *menu = SGRFindByIdentifier(row, @"Components.UI.ContextMenuButton*", &kMenuKey);
     CGFloat end = row.bounds.size.width - SGRSideMargin;
     if (menu && SGRVisibleThroughRow(menu, row)) {
         CGRect frame = [menu convertRect:menu.bounds toView:row];
@@ -177,37 +256,39 @@ static BOOL applyRow(UIView *cell) {
     }
     if (!art) leading = SGRSideMargin;
     UILabel *main = fitLabel(row, title), *detail = fitLabel(row, subtitle);
-    if (main || detail) {
-        UIView *marks[] = {
-            SGRFindByIdentifier(row, @"Components.UI.ExplicitIcon", NULL),
-            SGRFindByIdentifier(row, @"Components.UI.19andOverIcon", NULL),
-            SGRFindByIdentifier(row, @"Components.UI.PlayIndicator", NULL),
-        };
-        NSUInteger count = sizeof(marks) / sizeof(*marks);
-        if (main) fitLine(cell, &kTitleFit, row, main, leading, end, rtl, marks, count);
-        if (detail) fitLine(cell, &kSubtitleFit, row, detail, leading, end, rtl, marks, count);
+    // Badges can arrive or be replaced without a reuse event. One walk
+    // supplies both lines, playing bars and title ink.
+    __block UIView *explicit = nil, *age = nil, *wrapper = nil;
+    if (main || detail || (track && title)) {
+        SGForEachView(row, ^(UIView *view) {
+            NSString *identifier = view.accessibilityIdentifier;
+            if (!explicit && [identifier isEqual:@"Components.UI.ExplicitIcon"]) explicit = view;
+            else if (!age && [identifier isEqual:@"Components.UI.19andOverIcon"]) age = view;
+            else if (!wrapper && [identifier isEqual:@"Components.UI.PlayIndicator"]) wrapper = view;
+        });
     }
+    UIView *marks[] = { explicit, age, wrapper };
+    NSUInteger count = sizeof(marks) / sizeof(*marks);
+    fitLine(cell, &kTitleFit, row, main, leading, end, rtl, marks, count);
+    fitLine(cell, &kSubtitleFit, row, detail, leading, end, rtl, marks, count);
+    updateBars(cell, track ? row : nil, track ? title : nil, art, wrapper);
 
     // Match the Library in Focus. Native row height, artwork hit areas, playing
     // ink and the explicit/availability badges continue to belong to Spotify.
-    if (!SGRFocus()) applyHairline(row, leading, rtl);
+    if (!SGRFocus()) applyHairline(cell, row, leading, rtl);
     return YES;
 }
 
-static void updateBars(UIView *cell, UIView *row) {
+static void updateBars(UIView *cell, UIView *row, UIView *title, UIView *art, UIView *wrapper) {
     static char labelKey, barsKey;
-    UIView *title = SGRFindByIdentifier(row, @"Track.Row.Content.Title", &kTitleKey);
     if (!title) row = nil;
     if ([SGRExtraCovers() watch:cell]) {
-        UIView *art = SGRFindByIdentifier(row, @"Encore.ImageView", &kArtKey) ?: artHolderIn(row);
-        [SGRExtraCovers() trackRow:cell artwork:art track:nil valid:nil];
+        [SGRExtraCovers() trackRow:cell artwork:row ? art : nil track:nil valid:nil];
     }
     if (!row) { SGRFieldForgetTrack(cell); SGRForgetBarsRow(cell, SGRBarsPlaylist); return; }
     SGRWatchBarsRow(cell, SGRBarsPlaylist);
-    UIView *wrapper = SGRFindByIdentifier(row, @"Components.UI.PlayIndicator", NULL);
     UIView *bars = nil;
     if (SGRPlayingBarsEnabled()) {
-        UIView *art = SGRFindByIdentifier(row, @"Encore.ImageView", &kArtKey) ?: artHolderIn(row);
         SGRObserveIndicator(cell, wrapper, row, nil, nil, nil);
         SGRArtworkBars(cell, row, art, wrapper);
         if (SGRHasMountedBars(cell)) bars = SGFindRemembered(row, &barsKey, ^BOOL(UIView *v) {
@@ -222,13 +303,10 @@ static void updateBars(UIView *cell, UIView *row) {
 - (void)layoutSubviews {
     %orig;
     UICollectionViewCell *cell = (UICollectionViewCell *)self;
-    if (!SGRPlaylistHeaderOf(cell)) { SGRFieldForgetTrack(cell); SGRForgetBarsRow(cell, SGRBarsPlaylist); return; }
-    UIView *track = [cell.accessibilityIdentifier isEqual:@"Playlist.ItemCell"] ?
-        SGRFindByIdentifier(cell, @"Encore.ListRow", &kRowKey) : nil;
-    updateBars(cell, track);
+    if (!SGRPlaylistHeaderOf(cell)) { clearPlaylistRow(cell); return; }
     SGRClearCellPaint(cell);
     // A track row is not the curation row, so only the other cells are searched for its toolbar.
-    if (!applyRow(cell)) SGRPlaylistTakeCuration(cell);
+    if (!applyRow(cell, [cell.accessibilityIdentifier isEqual:@"Playlist.ItemCell"])) SGRPlaylistTakeCuration(cell);
 }
 
 - (UICollectionViewLayoutAttributes *)preferredLayoutAttributesFittingAttributes:(UICollectionViewLayoutAttributes *)attributes {
@@ -246,12 +324,8 @@ static void updateBars(UIView *cell, UIView *row) {
     SGRBarsRowMoved((UIView *)self);
 }
 - (void)prepareForReuse {
-    resetRowCover((UIView *)self);
-    restoreFit((UIView *)self, &kTitleFit);
-    restoreFit((UIView *)self, &kSubtitleFit);
-    SGRFieldForgetTrack((UIView *)self);
+    clearPlaylistRow((UIView *)self);
     [SGRExtraCovers() forget:(UIView *)self];
-    SGRForgetBarsRow((UIView *)self, SGRBarsPlaylist);
     %orig;
 }
 %end
@@ -446,22 +520,17 @@ static void installChipRow(void) {
 - (void)layoutSubviews {
     %orig;
     UIView *cell = (UIView *)self;
-    if (!sgr_playlistRoot || !SGIsInside(cell, sgr_playlistRoot)) { SGRFieldForgetTrack(cell); SGRForgetBarsRow(cell, SGRBarsPlaylist); return; }
-    updateBars(cell, SGRFindByIdentifier(cell, @"Track.Row", &kTrackRowKey));
+    if (!sgr_playlistRoot || !SGIsInside(cell, sgr_playlistRoot)) { clearPlaylistRow(cell); return; }
     SGRClearCellPaint(cell);
-    applyRow(cell);
+    applyRow(cell, YES);
 }
 - (void)didMoveToWindow {
     %orig;
     SGRBarsRowMoved((UIView *)self);
 }
 - (void)prepareForReuse {
-    resetRowCover((UIView *)self);
-    restoreFit((UIView *)self, &kTitleFit);
-    restoreFit((UIView *)self, &kSubtitleFit);
-    SGRFieldForgetTrack((UIView *)self);
+    clearPlaylistRow((UIView *)self);
     [SGRExtraCovers() forget:(UIView *)self];
-    SGRForgetBarsRow((UIView *)self, SGRBarsPlaylist);
     %orig;
 }
 %end

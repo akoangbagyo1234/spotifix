@@ -20,6 +20,8 @@
 #undef UIApplicationWillResignActiveNotification
 static BOOL focusLayout;
 static BOOL SGRFocus(void) { return focusLayout; }
+#import "Redesigned/Kit/SGRModeFinish.h"
+#import "../shared/mode-color.h"
 #import "bar-colors.inc"
 #import "../harness-fail.h"
 
@@ -38,6 +40,11 @@ static BOOL reduced;
     return CGRectMake(value * 260, 0, 40, 40);
 }
 @end
+
+void checkBackdropSampling(UIView *source);
+NSTimer *holdMovingInkTimer(void);
+CFTimeInterval startPausedInkBlend(NSTimeInterval duration, dispatch_block_t change);
+void resumePausedInkBlend(void);
 
 static void checkScrubGeometry(void) {
     UIView *host = [[UIView alloc] initWithFrame:CGRectMake(0, 0, 300, 80)];
@@ -255,7 +262,7 @@ static void runSolve(void) {
 @interface InkSource : UIView
 @property (nonatomic) NSUInteger snapshots;
 @property (nonatomic) CGSize snapshotSize;
-@property (nonatomic) CFTimeInterval lastSnapshot;
+@property (nonatomic, copy) void (^snapshotTaken)(CFTimeInterval time, BOOL settled);
 @property (nonatomic, copy) UIColor *(^frameColor)(BOOL updates);
 @property (nonatomic) BOOL waitingForDraw;
 @property (nonatomic) BOOL lastUpdates;
@@ -264,7 +271,6 @@ static void runSolve(void) {
 - (BOOL)drawViewHierarchyInRect:(CGRect)rect afterScreenUpdates:(BOOL)updates {
     self.snapshotSize = rect.size;
     self.snapshots++;
-    self.lastSnapshot = CACurrentMediaTime();
     if (self.frameColor) {
         self.lastUpdates = updates;
         UIColor *color = self.frameColor(updates);
@@ -273,7 +279,10 @@ static void runSolve(void) {
         if (self.waitingForDraw) CFRunLoopStop(CFRunLoopGetMain());
         return color != nil;
     }
-    return [super drawViewHierarchyInRect:rect afterScreenUpdates:updates];
+    CFTimeInterval time = CACurrentMediaTime();
+    BOOL drawn = [super drawViewHierarchyInRect:rect afterScreenUpdates:updates];
+    if (drawn && self.snapshotTaken) self.snapshotTaken(time, updates);
+    return drawn;
 }
 @end
 static InkSource *sg_source;
@@ -311,7 +320,12 @@ static void pausedColors(void) {
     field.motionHeld = YES;
     field.flows = YES;
     [sg_source addSubview:field];
-    field.backdropChanged = ^(NSTimeInterval duration) { SGRBackdropInkFollow(duration); };
+    __block NSUInteger pendingFades = 0;
+    field.backdropChanged = ^(NSTimeInterval duration) {
+        if (duration > 0) pendingFades++;
+        else if (pendingFades) pendingFades--;
+        SGRBackdropInkFollow(duration);
+    };
     artColor = UIColor.blueColor;
     int previous = sg_reports;
     [field setArtwork:[UIImage new] identity:@"blue" animated:NO];
@@ -320,22 +334,30 @@ static void pausedColors(void) {
         CGFloat blue[3];
         check(SGRBackdropColorBehind(field, blue) && blue[2] > blue[0], @"paused Colors starts on the blue cover");
         artColor = UIColor.blackColor;
-        CFTimeInterval start = CACurrentMediaTime();
-        [field setArtwork:[UIImage new] identity:@"black" animated:YES];
-        after(0.8, ^{
-            check(sg_source.lastSnapshot - start > 0.35, @"ink still samples while the paused discs blend");
+        CFTimeInterval start = startPausedInkBlend(1.2, ^{
+            [field setArtwork:[UIImage new] identity:@"black" animated:YES];
         });
-        after(1.5, ^{
-            CGFloat rgb[3];
-            check(!field.artworkMoving && sg_source.lastSnapshot - start >= 1.2 &&
-                  SGRBackdropColorBehind(field, rgb) && MAX(rgb[0], MAX(rgb[1], rgb[2])) < 0.02,
-                  @"paused Colors follows the full 1.2 s artwork blend and samples its black destination");
-            NSUInteger settled = sg_source.snapshots;
-            after(0.8, ^{
-                check(settled == sg_source.snapshots, @"paused Colors takes no snapshots after the blend settles");
-                finish();
+        __block BOOL sampled = NO;
+        sg_source.snapshotTaken = ^(CFTimeInterval time, BOOL settled) {
+            if (!sampled && time - start > 0.35) {
+                check(!settled && !field.artworkMoving, @"ink still samples while the paused discs blend");
+                sampled = YES;
+                resumePausedInkBlend();
+            }
+            if (!sampled || !settled || pendingFades || time - start < 1.2) return;
+            sg_source.snapshotTaken = nil;
+            // publishInk runs after drawViewHierarchyInRect returns.
+            dispatch_async(dispatch_get_main_queue(), ^{
+                CGFloat rgb[3];
+                check(!field.artworkMoving && SGRBackdropColorBehind(field, rgb) && MAX(rgb[0], MAX(rgb[1], rgb[2])) < 0.02,
+                      @"paused Colors follows the full 1.2 s artwork blend and samples its black destination");
+                NSUInteger snapshots = sg_source.snapshots;
+                after(0.8, ^{
+                    check(snapshots == sg_source.snapshots, @"paused Colors takes no snapshots after the blend settles");
+                    finish();
+                });
             });
-        });
+        };
     });
 }
 
@@ -448,10 +470,17 @@ static void scriptedFrames(UIWindow *window) {
     };
 
     SGRBackdropInkSetSource(sg_source, YES);
+    NSTimer *moving = holdMovingInkTimer();
     nextDraw(sg_source, YES, @"moving source draws a committed frame");
+    check(!sg_source.lastUpdates, @"moving capture does not wait for presentation");
     check(CGSizeEqualToSize(sg_source.snapshotSize, CGSizeMake(kInkColumns, kInkRows)),
           @"moving source snapshots only at the ink grid resolution");
     checkGray(sg_source, 0, @"committed black");
+    NSUInteger initial = sg_source.snapshots;
+    [moving fire];
+    check(moving.valid && sg_source.snapshots == initial + 1 && !sg_source.lastUpdates,
+          @"the repeating timer draws exactly one further committed frame");
+    check(reports == 1, @"a repeated black frame does not publish the same ink twice");
     check(!inkChanges, @"hidden observers receive no ink changes");
     observer.hidden = NO;
     check(inkChanges == 1, @"unhiding replays the missed ink reading");
@@ -466,9 +495,9 @@ static void scriptedFrames(UIWindow *window) {
     row.alpha = 0;
     [NSNotificationCenter.defaultCenter postNotificationName:UIApplicationWillResignActiveNotification
                                                      object:UIApplication.sharedApplication];
-    check(!sg_source.lastUpdates, @"moving capture does not wait for presentation");
     int before = reports;
     SGRBackdropInkSetSource(sg_source, NO);
+    check(!moving.valid, @"the static handoff invalidates the moving timer");
     pending = [UIColor colorWithWhite:184 / 255.0 alpha:1];
     SGRBackdropInkFollow(0);
     nextDraw(sg_source, YES, @"static handoff draws");
@@ -728,6 +757,7 @@ static void runField(UIWindow *window) {
     if (app.runningChecks) return;
     app.runningChecks = YES;
     [NSTimer scheduledTimerWithTimeInterval:0 repeats:NO block:^(NSTimer *timer) {
+        checkBackdropSampling(self.window.rootViewController.view);
         scriptedFrames(self.window);
         colorsSurface(self.window);
         fluidOverlay(self.window);

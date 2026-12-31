@@ -55,9 +55,13 @@
 #import "Redesigned/Kit/SGRFrameClock.h"
 #import "Redesigned/Lyrics/LyricsLook.h"
 #import "Shared/AudioEffects/AudioEffects.h"
-#import "Shared/Lyrics/Lyrics.h"
+#import "Shared/Lyrics/KaraokeTiming.h"
 #import "Shared/Player/PlayerEvents.h"
 #import "Shared/Player/PlayerState.h"
+#import "Shared/Player/SGPlayerClock.h"
+#if SG_CLOVER
+#import "Shared/ShaderPort/SGShaderPort.h"
+#endif
 #import "Player.h"
 #import "PlayerLyricLine.h"
 #import "PlayerLyricStages.h"
@@ -216,7 +220,7 @@ static NSDictionary *noActions(void) {
     CADisplayLink *_link;
     float _drawRate;
     NSTimer *_wakeTimer; // no display link while silent; only checks for newly published sound
-    BOOL _reading, _idle, _inactive, _stopped, _presented;
+    BOOL _reading, _idle, _inactive, _stopped, _presented, _advancing;
     float _front[kBands], _back[kBands], _peak, _pulse;
     uint64_t _generation;
     CFTimeInterval _fresh;
@@ -245,11 +249,11 @@ static NSDictionary *noActions(void) {
     UILabel *_lyricFront;
     NSArray<SGKaraokeLine *> *_lines;
     BOOL _linesTimed;
+    SGKaraokeLeadInterval _lead;
     NSString *_linesTrack;
-    NSInteger _lineIndex;
+    NSInteger _lineIndex, _lastPositionMs;
     BOOL _asked;   // the playing track was asked for lyrics once
-    CFTimeInterval _sampleEpoch, _delayAt;
-    NSInteger _delayMs;
+    CFTimeInterval _sampleEpoch;
     SGRLyricStage *_stage;   // Poster's or Cut's, in the words' host; nil for the other styles
 }
 
@@ -352,12 +356,16 @@ static UIColor *lit(UIColor *color, CGFloat luminance, CGFloat saturationFloor) 
     [center addObserver:self selector:@selector(becomeActive) name:UIApplicationDidBecomeActiveNotification object:nil];
     SGRObserveSceneChanges(self, @selector(updateMotion));
     [center addObserver:self selector:@selector(updateMotion) name:SGRPlayerVisibilityDidChangeNotification object:nil];
+#if SG_CLOVER
+    [center addObserver:self selector:@selector(shaderMotionChanged:) name:SGShaderPortMotionChanged object:nil];
+#endif
     [center addObserver:self selector:@selector(updateMotion) name:SGPlayerTransitionNotification object:nil];
     [center addObserver:self selector:@selector(updateMotion) name:SGPlayerTransitionEndedNotification object:nil];
     [center addObserver:self selector:@selector(artworkChanged) name:SGRNowPlayingArtworkDidChangeNotification object:nil];
     [center addObserver:self selector:@selector(styleChanged) name:SGRVisualiserStyleDidChangeNotification object:nil];
     [center addObserver:self selector:@selector(nebulaParamsChanged) name:SGRVisualiserParamsDidChangeNotification object:nil];
     [center addObserver:self selector:@selector(lyricsKept:) name:SGKaraokeLinesKeptNotification object:nil];
+    [center addObserver:self selector:@selector(lyricOffsetChanged:) name:SGLyricsOffsetsDidChangeNotification object:nil];
     SGAddPlayerStateObserver(self);
     [self styleChanged];
     [self artworkChanged];
@@ -580,7 +588,8 @@ static UIColor *lit(UIColor *color, CGFloat luminance, CGFloat saturationFloor) 
         _asked = YES;
         _lines = _sample ? SGRLyricsSampleLines() : SGKaraokeLinesForTrack(_linesTrack);
         // Classify only when taking a new array, never on the frame clock.
-        _linesTimed = _lines && SGKaraokeLinesTiming(_lines) != SGKaraokeTimingNone;
+        _linesTimed = SGKaraokePublishedTiming(_lines) != SGKaraokeTimingNone;
+        _lead = (SGKaraokeLeadInterval){0};
         if (!_sample && !_lines) SGKaraokeRequestLyrics(_linesTrack);
     }
     return _lines;
@@ -608,15 +617,9 @@ static UIColor *lit(UIColor *color, CGFloat luminance, CGFloat saturationFloor) 
         return (NSInteger)fmod((CACurrentMediaTime() - _sampleEpoch) * 1000, SGRLyricsSampleLength());
     }
     NSInteger ms = SGKaraokePositionMs();
+    _lastPositionMs = ms;
     if (ms < 0) return ms;
-    // The delay takes a lock and reads the offsets; once a second is enough for a change of it to land, and it
-    // keeps a lock off every frame. The frame itself only needs a line to move when the clock passes it.
-    CFTimeInterval now = CACurrentMediaTime();
-    if (!_delayAt || now - _delayAt > 1) {
-        _delayAt = now;
-        _delayMs = SGKaraokeDelayMs();
-    }
-    return ms - _delayMs;
+    return ms - SGKaraokeDelayMs();
 }
 
 // The line the clock names, or -1 for the hills alone: no synced lyrics, before the first, in a break, or while
@@ -624,7 +627,8 @@ static UIColor *lit(UIColor *color, CGFloat luminance, CGFloat saturationFloor) 
 - (NSInteger)lineAt:(NSInteger)ms lines:(NSArray<SGKaraokeLine *> *)lines {
     if (!lines.count || ms < 0 || self.blurred) return -1;
     if (!_linesTimed) return -1;
-    NSInteger index = SGKaraokeLeadLine(lines, ms);
+    if (ms < _lead.from || ms >= _lead.until) _lead = SGKaraokePublishedInterval(lines, ms);
+    NSInteger index = _lead.index;
     if (index < 0) return -1;
     SGKaraokeLine *line = lines[(NSUInteger)index];
     BOOL nextFarOff = index + 1 >= (NSInteger)lines.count || lines[(NSUInteger)index + 1].start - ms > kLyricBreakMs;
@@ -727,13 +731,32 @@ static UIColor *lit(UIColor *color, CGFloat luminance, CGFloat saturationFloor) 
     [_stage setField:field centre:CGRectGetMidY(field) lineElsewhere:!CGRectIsNull(line)];
 }
 
+// A shader masks the field's layers without changing the player's visibility. The settings card has its own view.
+static BOOL shaderCoversVisualiser(UIView *view) {
+#if SG_CLOVER
+    UIView *field = SGRPlayerField();
+    return field && SGShaderPortFieldCoverage(field) != SGShaderPortUncovered && [view isDescendantOfView:field];
+#else
+    return NO;
+#endif
+}
+
+#if SG_CLOVER
+- (void)shaderMotionChanged:(NSNotification *)note {
+    UIView *field = SGRPlayerField();
+    if (!field || note.object != field || ![self isDescendantOfView:field]) return;
+    [self updateMotion];
+    [self tellCover];
+}
+#endif
+
 // The player's view tells PlayerMotion.x whether its stage's line takes the cover's place: only while it is in a
 // window with Spotify in front, so a closed player or one in the background gives the cover back. Inactive is
 // still foreground: the stage remains visible there, even while its motion is held, and still owns its space.
 - (void)tellCover {
     if (!_ownsCover) return;
     BOOL front = self.window && UIApplication.sharedApplication.applicationState != UIApplicationStateBackground;
-    SGRPlayerLyricStageTakesCover(front && _stage.showing);
+    SGRPlayerLyricStageTakesCover(front && _stage.showing && !shaderCoversVisualiser(self));
 }
 
 - (void)setOwnsCover:(BOOL)ownsCover {
@@ -742,13 +765,18 @@ static UIColor *lit(UIColor *color, CGFloat luminance, CGFloat saturationFloor) 
     else SGRPlayerLyricStageTakesCover(NO);
 }
 
+- (void)lyricOffsetChanged:(NSNotification *)note {
+    if (!_sample && !_stopped && readsLyrics(_style) && [self presentationEligible]) [self readLine];
+}
+
 - (void)lyricsKept:(NSNotification *)note {
     if (_sample || ![note.object isEqual:SGKaraokePlayingTrack()]) return;
     _lines = nil;
     _linesTimed = NO;
     _asked = NO;
     _lineIndex = kLineUnread;
-    [self readLine];
+    // A new view prepares its first line before attachment. A covered player waits for its reveal.
+    if ((!self.window && !_ownsCover) || [self presentationEligible]) [self readLine];
 }
 
 #pragma mark - showing
@@ -815,17 +843,22 @@ static UIColor *lit(UIColor *color, CGFloat luminance, CGFloat saturationFloor) 
         [self artworkChanged];
     }
     if (!state.isPaused) _idle = NO;
-    // A pause leaves the link down, so the new track's line (or the same one, a pause into the song) is read here.
-    [self takeUpTrack];
-    [self readLine];
-    [self updateMotion];
+    [self updateMotionForPlaybackChange:YES];
 }
 
 // With the link down (a pause, a scrub while paused) a position report is the only clock there is.
 - (void)playerStateDidReport:(SPTPlayerState *)state {
+    if (_stopped) return;
+    // A buffering-only transition may never deliver DidChange. Keep this
+    // separate from _reading, which is also held off by visibility and power.
+    if (state && _advancing != (SGPlayerClockRate(state) > 0)) {
+        [self updateMotionForPlaybackChange:YES];
+        return;
+    }
     // Off the screen nothing is read: the Player page's preview is kept between taps and held by nothing once
     // the page is gone, and a report there would only advance its sample's lines and measure its labels.
-    if (readsLyrics(_style) && (!_link || _sample) && [self presentationEligible]) [self readLine];
+    if (readsLyrics(_style) && (!_link || _sample) && [self presentationEligible] &&
+        (!state || _sample || _advancing || SGPlayerClockPositionMs(state) != _lastPositionMs)) [self readLine];
 }
 
 - (void)didMoveToWindow {
@@ -872,7 +905,7 @@ static UIColor *lit(UIColor *color, CGFloat luminance, CGFloat saturationFloor) 
         SGRSceneBackgrounded(self.window) || SGRPlayerLandscapeCovers(self.window)) return NO;
     UIView *field = SGRPlayerField();
     for (UIView *view = self; view; view = view.superview) {
-        if (view == field) return SGRPlayerIsVisible();
+        if (view == field) return SGRPlayerIsVisible() && !shaderCoversVisualiser(self);
         if (view.hidden || view.alpha <= 0.01) return NO;
     }
     return YES;
@@ -886,12 +919,21 @@ static UIColor *lit(UIColor *color, CGFloat luminance, CGFloat saturationFloor) 
 // Moving while it may and there is something to show: the song playing, or the hills still settling after it
 // stopped. While the player animates, it comes back once the animation is expected to be over.
 - (void)updateMotion {
+    [self updateMotionForPlaybackChange:NO];
+}
+
+- (void)updateMotionForPlaybackChange:(BOOL)changed {
     [NSObject cancelPreviousPerformRequestsWithTarget:self selector:@selector(updateMotion) object:nil];
     if (_stopped) return;
     BOOL presented = [self presentationEligible];
     BOOL revealed = presented && !_presented;
     _presented = presented;
-    if (revealed && readsLyrics(_style)) [self readLine];
+    // A pause can leave the link down. Read immediately when visible, or take up only the
+    // latest track on return after any number of changes behind landscape or an interruption.
+    if (presented && (changed || revealed) && readsLyrics(_style)) {
+        if (!_sample) [self takeUpTrack];
+        [self readLine];
+    }
     BOOL may = presented && [self powerAllowsRendering];
     NSTimeInterval wait = SGPlayerRenderHoldEnds() - CACurrentMediaTime();
     if (may && wait > 0) {
@@ -899,7 +941,8 @@ static UIColor *lit(UIColor *color, CGFloat luminance, CGFloat saturationFloor) 
         [self performSelector:@selector(updateMotion) withObject:nil afterDelay:wait + kTransitionSlack inModes:@[NSRunLoopCommonModes]];
     }
     SPTPlayerState *state = SGPlayerState();
-    BOOL playing = state.isPlaying && !state.isPaused;
+    BOOL playing = SGPlayerClockRate(state) > 0;
+    _advancing = playing;
     // The settings card's sample has no track to play: its clock steps the lines for as long as it is on screen.
     BOOL sampleTicking = _sample && readsLyrics(_style);
     // Reattaching the reader resets the idle clock before deciding whether to draw.

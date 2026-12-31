@@ -7,6 +7,19 @@
 #import "Shared/AnimatedArtwork/SGAlbumCovers.h"
 #import <objc/runtime.h>
 
+@interface HarnessLongQueue : NSArray
+@property(nonatomic, strong) NSArray *head;
+@property(nonatomic) NSUInteger reads;
+@end
+@implementation HarnessLongQueue
+- (id)copyWithZone:(NSZone *)zone { return self; }
+- (NSUInteger)count { return 4096; }
+- (id)objectAtIndex:(NSUInteger)index {
+    ++_reads;
+    return index < _head.count ? _head[index] : NSNull.null;
+}
+@end
+
 @interface BarCoordinator : NSObject
 @property(nonatomic, copy) void (^completion)(id);
 @property(nonatomic, getter=isCancelled) BOOL cancelled;
@@ -106,6 +119,7 @@ static void checkBarTransitions(void) {
 
 static NSMutableArray<NSNumber *> *feedback;
 static NSMutableDictionary<NSString *, id> *pendingArtwork;
+static NSUInteger coverMetadataScans;
 static CFTimeInterval fixtureTime = 1;
 CFTimeInterval SGBarFixtureClock(void) { return fixtureTime; }
 
@@ -126,6 +140,7 @@ static UIImage *picture(UIColor *color, NSString *digest) {
 
 NSString *SGAlbumCoverDigest(UIImage *image) { return objc_getAssociatedObject(image, &digestKey); }
 NSArray<NSString *> *SGAlbumCoverMetadataKeys(NSDictionary *metadata) {
+    coverMetadataScans++;
     return metadata[@"image_url"] ? @[metadata[@"image_url"]] : @[];
 }
 static __weak UIImageView *customHost;
@@ -446,6 +461,9 @@ static void checkSwipes(void) {
         HARNESS_CHECK(!art.layer.animationKeys.count && !pager.layer.animationKeys.count);
     };
     void (^unmasked)(void) = ^{
+        // Advance the fallback explicitly when the fixture clock has
+        // jumped past the full-rate handoff window.
+        [[sg_swipe valueForKey:@"handoffTimer"] fire];
         [pan advanceFrame];
         HARNESS_CHECK(!sg_swipe.preview && !sg_swipe.metadataPreview && !art.layer.mask && !pager.layer.mask);
         HARNESS_CHECK([host.subviews isEqual:restingViews] && !art.layer.animationKeys.count && !pager.layer.animationKeys.count);
@@ -566,7 +584,12 @@ static void checkSwipes(void) {
         pager.contentOffset = CGPointMake(300, 0);
         pan.finger = CGPointMake(-10 * direction, 0);
         pager.moving = YES;
+        HarnessLongQueue *queue = [HarnessLongQueue new];
+        queue.head = sg_state.future;
+        sg_state.future = queue;
         [pan send:UIGestureRecognizerStateBegan];
+        sg_state.future = queue.head;
+        HARNESS_CHECK(queue.reads > 0 && queue.reads <= 4);
         pan.finger = CGPointMake(-300 * direction, 0);
         pager.contentOffset = CGPointMake(300 + 300 * direction, 0);
         [pan send:UIGestureRecognizerStateChanged];
@@ -580,7 +603,11 @@ static void checkSwipes(void) {
     for (NSNumber *reduced in @[@NO, @YES]) {
         harnessMotion = reduced.boolValue ? reduceMotion : allowMotion;
         commit();
+        fixtureTime += .2;
+        HARNESS_AWAIT([sg_swipe valueForKey:@"handoffTimer"] != nil);
+        NSTimer *parked = [sg_swipe valueForKey:@"handoffTimer"];
         chain(1, @"Previous", picture(UIColor.blueColor, @"C"));
+        HARNESS_CHECK(!parked.valid);
         held(@"C");
         HARNESS_CHECK([((SGRBarText *)sg_swipe.metadataPreview.subviews.firstObject).title.text isEqual:@"Previous"]);
         native.image = picture(UIColor.greenColor, @"B");
@@ -607,6 +634,7 @@ static void checkSwipes(void) {
         unmasked();
     }
     puts("PASS recycled titles, delayed A-B-C and repeated A-B-A acknowledgements or coalesced deadline");
+    puts("PASS chained swipes read at most four entries from a 4096-item future and retire parked timers");
 
     harnessMotion = allowMotion;
     commit();
@@ -641,10 +669,16 @@ static void checkSwipes(void) {
     art.layer.cornerRadius = 18;
     [sg_swipe followPager:pager artwork:art];
     HARNESS_CHECK(CGRectEqualToRect(sg_swipe.preview.frame, art.frame) && sg_swipe.preview.layer.cornerRadius == 18);
+    // A revised delivery can beat the original preview request.
+    second.metadata = @{@"image_url": @"updated"};
+    playingCover = picture(UIColor.blueColor, @"updated");
+    [center postNotificationName:SGRNowPlayingArtworkDidChangeNotification object:nil];
+    held(@"updated");
     deliver(@"Next", picture(UIColor.redColor, @"A"));
-    held(@"B");
+    held(@"updated");
     native.image = playingCover;
     released();
+    second.metadata = @{@"image_url": @"B", @"album_uri": @"spotify:album:custom"};
     playingCover = nil;
     coverOwner = nil;
     art.frame = full;
@@ -657,7 +691,12 @@ static void checkSwipes(void) {
     commit();
     native.image = picture(UIColor.greenColor, @"B");
     play(start);
+    coverOwner = start.URI;
+    playingCover = original;
+    [center postNotificationName:SGRNowPlayingArtworkDidChangeNotification object:nil];
     held(@"B");
+    playingCover = nil;
+    coverOwner = nil;
     play(second);
     released();
     second.URI = secondURI;
@@ -858,6 +897,43 @@ static void checkSwipes(void) {
     puts("PASS newer playback wins during settlement");
 
     commit();
+    NSUInteger scans = coverMetadataScans;
+    play(second);
+    for (int i = 0; i < 120; ++i) [sg_swipe refreshArtwork];
+    HARNESS_CHECK(coverMetadataScans == scans + 1);
+    fixtureTime += .2;
+    HARNESS_AWAIT([sg_swipe valueForKey:@"handoffTimer"] != nil);
+    NSTimer *timer = [sg_swipe valueForKey:@"handoffTimer"];
+    HARNESS_CHECK(timer.valid && fabs(timer.timeInterval - .1) < .0001 && ![sg_swipe valueForKey:@"link"]);
+    native.image = picture(UIColor.greenColor, @"B");
+    [center postNotificationName:SGRNowPlayingArtworkDidChangeNotification object:nil];
+    HARNESS_CHECK(!timer.valid && !sg_swipe.preview && !art.layer.mask);
+    commit();
+    play(second);
+    fixtureTime += .2;
+    HARNESS_AWAIT([sg_swipe valueForKey:@"handoffTimer"] != nil);
+    timer = [sg_swipe valueForKey:@"handoffTimer"];
+    // The bridge can deliver a revision before the native view catches up.
+    second.metadata = @{@"image_url":@"revised"};
+    coverOwner = second.URI;
+    playingCover = picture(UIColor.blueColor, @"revised");
+    [center postNotificationName:SGRNowPlayingArtworkDidChangeNotification object:nil];
+    held(@"revised");
+    HARNESS_CHECK(timer.valid && ![sg_swipe valueForKey:@"link"]);
+    coverOwner = start.URI;
+    playingCover = original;
+    [center postNotificationName:SGRNowPlayingArtworkDidChangeNotification object:nil];
+    held(@"revised");
+    playingCover = nil;
+    coverOwner = nil;
+    // A native image may change without notice.
+    native.image = picture(UIColor.greenColor, @"revised");
+    HARNESS_AWAIT(!sg_swipe.preview);
+    HARNESS_CHECK(!timer.valid && !art.layer.mask && !pager.layer.mask);
+    second.metadata = @{@"image_url": @"B", @"album_uri": @"spotify:album:custom"};
+    puts("PASS 120 unchanged cover reports share a scan, parked handoffs accept immediate and unannounced images");
+
+    commit();
     second.metadata = start.metadata;
     play(second);
     released();
@@ -874,9 +950,18 @@ static void checkSwipes(void) {
     native.image = nil;
     [sg_optionsWatcher playerStateDidReport:sg_state];
     held(@"B");
-    native.image = picture(UIColor.greenColor, @"B");
+    second.metadata = @{@"image_url": @"after-timeout"};
+    coverOwner = second.URI;
+    playingCover = picture(UIColor.blueColor, @"after-timeout");
+    [center postNotificationName:SGRNowPlayingArtworkDidChangeNotification object:nil];
+    held(@"after-timeout");
+    HARNESS_CHECK(![sg_swipe valueForKey:@"handoffTimer"] && ![sg_swipe valueForKey:@"link"]);
+    native.image = playingCover;
     [sg_optionsWatcher playerStateDidReport:sg_state];
     released();
+    playingCover = nil;
+    coverOwner = nil;
+    second.metadata = @{@"image_url": @"B", @"album_uri": @"spotify:album:custom"};
     beginCommit(NO);
     play(second);
     deliver(@"Next", nil);

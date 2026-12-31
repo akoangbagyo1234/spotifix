@@ -29,11 +29,13 @@
 // (the creator, and the length line, already in the app's language). Its buttons draw Spotify's glyphs and
 // fire Spotify's own concealed controls, so every action, state and language stays Spotify's.
 #import "Core/SGCore.h"
-#import "Redesigned/Kit/SGRModeFinish.h"
 #import "Redesigned/Kit/SGRKit.h"
+#import "Redesigned/Kit/SGRModeFinish.h"
+#import "Redesigned/Theme/SGRTheme.h"
 #import "Shared/ContextMenu/MenuLayout.h"
 #import "Redesigned/ContextMenu/PageURI.h"
 #import "Shared/AlbumQueue/AlbumQueue.h"
+#import "Shared/LikedSongs/LikedMarks.h"
 #import "Redesigned/Kit/SGRCoverViewer.h"
 #import "Redesigned/Kit/SGRHeroVeil.h"
 #import "Redesigned/Kit/SGRHeaderClip.h"
@@ -138,7 +140,7 @@ static void bindBarPlay(UIView *page) {
 %hook UINavigationItem
 - (void)setRightBarButtonItems:(NSArray<UIBarButtonItem *> *)items animated:(BOOL)animated {
     if (items.count && ownsPlaylistItem(self)) concealBarPlay(items);
-    %orig;
+    %orig(SGLikedKeepBarButtons(self, items), animated);
 }
 %end
 
@@ -159,6 +161,7 @@ static void bindBarPlay(UIView *page) {
 @property(nonatomic, strong) SGRPlaylistDescription *descriptionTarget;
 @property(nonatomic) BOOL playlistCard;
 @property(nonatomic, weak) CALayer *likedBadge;
+@property(nonatomic, weak) UIView *likedBackdrop;
 - (void)fitSquare:(UIView *)cover;
 @end
 
@@ -506,10 +509,6 @@ static Class mixHeaderClass(void) {
     [_veil artWillLayOut];
     _surface.frame = bounds;
     _picture.frame = _surface.bounds;
-    if (SGCurrentVisualMode()) {
-        if (CGRectIsEmpty(_besideFrame)) SGRModeRemoveReflection(_surface);
-        else SGRModeFinishCover(_surface);
-    }
     [_clip setFrame:_picture.frame];
     SGRHeroTopScrim(_scrim, bounds);
     CGFloat band = self.printedBand;
@@ -553,7 +552,19 @@ static Class mixHeaderClass(void) {
     if (_picture.image == image || width < _coverWidth) return;
     _coverWidth = width;
 
+    // A cached cover is already moving with the page. Only soften the first still
+    // that turns up in an empty, visible hero. Keep the scroll mask and clip independent.
+    BOOL fadeIn = late && !_picture.image && !_clip && !_picture.hidden && !self.hidden &&
+                  self.window && !SGRReduceMotion();
     _picture.image = image;
+    if (fadeIn) {
+        CABasicAnimation *fade = [CABasicAnimation animationWithKeyPath:@"opacity"];
+        fade.fromValue = @0;
+        fade.toValue = @(_picture.layer.opacity);
+        fade.duration = SGRMotionToken(SGRMotionRespond, SGRCurrentMotion()).duration;
+        fade.timingFunction = [CAMediaTimingFunction functionWithName:kCAMediaTimingFunctionEaseOut];
+        [_picture.layer addAnimation:fade forKey:@"sgr.playlist.firstCover"];
+    }
     _needsField = YES;
     [self sgr_publishCoverIfNeeded];
     static BOOL logged;
@@ -701,8 +712,6 @@ static void applyHero(UIView *layout, UIView *cover, UIView *plane, UIView *bloc
     if (!CGRectEqualToRect(hero.frame, frame)) hero.frame = frame;
 
     UIImageView *source = SGRHeaderArtworkIn(cover);
-    if (requestedCard) SGRModeFinishCover(source);
-    else SGRModeRemoveReflection(source);
     [hero followCover:source];
     hero.veil.color = SGRPlaylistFieldColor(layout);
     [hero bindContainer:cover requestedCard:requestedCard playlistURI:info.playlistURI];
@@ -871,6 +880,8 @@ static NSString *artistTitle(UIView *block) {
     __weak UIView *_square;
     CATransform3D _nativeContents, _fittedContents;
     id _squareShadow;
+    __weak SGRPlayCapsule *_likedPlay;
+    UIColor *_playlistPlayFill;
 }
 
 // HeaderContentLayout owns the square's constraints. Scale only the ShadowContainer's
@@ -915,6 +926,8 @@ static NSString *artistTitle(UIView *block) {
 }
 - (instancetype)initWithFrame:(CGRect)frame {
     if (!(self = [super initWithFrame:frame])) return nil;
+    SGVisualMode mode = SGCurrentVisualMode();
+    if (mode) [self usePlaylistGlassWithTint:SGRModeTint() accent:SGRModeAccent() fill:SGRModePlaylistFillFor(mode)];
     // Bind before Cover Beside switches every label to unlimited lines, even if metadata is still loading.
     _descriptionLabel = (id)SGFirstView(self, ^BOOL(UIView *view) {
         return [view isKindOfClass:UILabel.class] && ((UILabel *)view).numberOfLines == 2 &&
@@ -928,11 +941,50 @@ static NSString *artistTitle(UIView *block) {
     [self addSubview:_descriptionTarget];
     return self;
 }
+- (void)sgr_updateLikedGlass {
+    if (!_likedBackdrop && !_playlistPlayFill) return;
+    if (!_likedPlay) _likedPlay = (id)firstOfClass(self, SGRPlayCapsule.class);
+    SGRPlayCapsule *play = _likedPlay;
+    if (!play.glassFill) return;
+    // On this dark wash Play can use the same glass as Shuffle and Download.
+    // Keep the original RGB for the capsule's opaque accessibility fallback,
+    // and the full shade for light palettes where the lettering needs it.
+    BOOL subtle = _likedBackdrop && SGRThemeForPage(@"detail").style != UIUserInterfaceStyleLight;
+    if (subtle == (_playlistPlayFill != nil)) return;
+    if (subtle) {
+        _playlistPlayFill = play.glassFill;
+        play.glassFill = [_playlistPlayFill colorWithAlphaComponent:0.12];
+    } else {
+        play.glassFill = _playlistPlayFill;
+        _playlistPlayFill = nil;
+    }
+    [play refreshInk];
+}
+- (void)setLikedBackdrop:(UIView *)backdrop {
+    _likedBackdrop = backdrop;
+    [self sgr_updateLikedGlass];
+}
+- (void)sgr_refreshTheme {
+    [self sgr_updateLikedGlass];
+    [super sgr_refreshTheme];
+    // Reduce Transparency can replace the glass pane without changing its tint.
+    if (_likedBackdrop) [_likedPlay setNeedsLayout];
+}
 - (void)clipUnderTopBar {
     [super clipUnderTopBar];
-    if (!_likedBadge) return;
+    UIView *backdrop = _likedBackdrop;
+    if (!backdrop && !_likedBadge) return;
     [CATransaction begin];
     [CATransaction setDisableActions:YES];
+    if (backdrop) {
+        // The header and list move independently. Fade by the bottom of the
+        // actual content layout, including when a pull hides the heart.
+        CGRect frame = backdrop.bounds;
+        CGFloat bottom = [self convertPoint:CGPointMake(0, CGRectGetMaxY(self.bounds)) toView:backdrop].y;
+        frame.size.height = MAX(0, MIN(frame.size.height, bottom - CGRectGetMinY(frame)));
+        CALayer *fade = backdrop.layer.mask;
+        if (!CGRectEqualToRect(fade.frame, frame)) fade.frame = frame;
+    }
     _likedBadge.hidden = self.compactTitle.alpha > 0;
     [CATransaction commit];
 }
@@ -964,9 +1016,13 @@ static void showDetails(SGRPlaylistHeaderInfo *info, NSString *title, NSString *
         [info showTitle:title creator:name length:length about:nil];
         return;
     }
+    NSAttributedString *previous = target.preview;
     [target update:body width:width font:label.font];
+    BOOL replace = previous != target.preview || ![label.text isEqualToString:target.preview.string];
     [info showTitle:title creator:name length:length about:target.preview.string];
-    if (![target.preview isEqual:label.attributedText]) label.attributedText = target.preview;
+    // UIKit applies the paragraph alignment to the label's attributed text.
+    // Keep it intact while the same preview scrolls or the header collapses.
+    if (replace) label.attributedText = target.preview;
     target.isAccessibilityElement = !target.hidden;
     label.isAccessibilityElement = target.hidden;
 }
@@ -1036,6 +1092,7 @@ static void showPlaylist(SGRPlaylistHeaderInfo *info, UIView *block, UIView *roo
     pinned.menuLayoutKey = artistPage ? nil : SGRKeyPlaylistMenuLayout;
     info.playlistURI = artistPage || liked ? nil : playlistURI(page, root, model, more);
     pinned.menuURI = info.playlistURI;
+    SGRPlaylistBindHistory(page, info.playlistURI);
     pinned.followsHeaderMaterial = !artistPage;
     SGRPinnedDownload(page, &kPinnedDownloadKey, independent ? download : nil).followsHeaderMaterial = !artistPage;
     SGRLayoutCompactTitle(page, info, title, nil);
@@ -1132,9 +1189,34 @@ static SGRPlaylistHeaderInfo *applyInfo(UIView *block, UIView *headerRoot, UIVie
 
 // Find on this page and Sort sit above the cover, shown as the page is pulled down. They stay Spotify's own
 // controls, so the tap opens Spotify's find page; only the gray box becomes glass.
+static UIControl *sortControlIn(UIView *box, UIView *glass) {
+    // UIKit's glass is inserted first and can contain controls of its own. Walk only
+    // the original content, including wrappers used when the toolbar is rebuilt.
+    UIControl *fallback = nil;
+    for (UIView *child in box.subviews) {
+        if (child == glass || child.hidden || child.alpha <= 0.01 || !child.userInteractionEnabled) continue;
+        UIControl *control = [child isKindOfClass:UIControl.class] ? (UIControl *)child : sortControlIn(child, glass);
+        if (!control) continue;
+        NSString *identifier = control.accessibilityIdentifier;
+        if ([identifier isEqual:@"Components.Header.UI.Toolbar.Button"]) return control;
+        if (!identifier.length && !fallback) fallback = control;
+    }
+    return fallback;
+}
+
+static void backToolbarGlass(UIView *glass, UIControl *fieldHost) {
+    // Reduce Transparency can replace the effect with a plain fill. It has
+    // no touch owner, so skip searching Spotify's toolbar on every layout.
+    // Legacy panes keep their binding while touch feedback is suspended.
+    if (!SGIsGlassSurface(glass)) return;
+    UIControl *owner = fieldHost ?: sortControlIn(glass.superview, glass);
+    if (!owner) SGGlassDetachTouch(glass);
+    SGRGlassBacks(glass, owner);
+}
+
 @interface SGRFindPill : NSObject
 @property(nonatomic, weak) UIView *box;
-@property(nonatomic, strong) UIView *fieldHost;
+@property(nonatomic, strong) UIControl *fieldHost;
 @end
 @implementation SGRFindPill
 - (instancetype)initWithBox:(UIView *)box {
@@ -1166,19 +1248,18 @@ static SGRPlaylistHeaderInfo *applyInfo(UIView *block, UIView *headerRoot, UIVie
     } else if ([box isKindOfClass:UITextField.class]) {
         // Interactive glass on the field itself competes with Encore's editing gesture.
         if (!_fieldHost) {
-            _fieldHost = [UIView new];
+            _fieldHost = [UIControl new];
             _fieldHost.userInteractionEnabled = NO;
+            _fieldHost.accessibilityElementsHidden = YES;
             _fieldHost.autoresizingMask = UIViewAutoresizingFlexibleWidth | UIViewAutoresizingFlexibleHeight;
         }
         if (box.subviews.firstObject != _fieldHost) [box insertSubview:_fieldHost atIndex:0];
         if (!CGRectEqualToRect(_fieldHost.frame, box.bounds)) _fieldHost.frame = box.bounds;
-        SGRGlassCapsuleInside(_fieldHost, &glassKey, size, NO);
+        UIView *glass = SGRGlassCapsuleInside(_fieldHost, &glassKey, size, NO);
+        backToolbarGlass(glass, _fieldHost);
     } else {
         UIView *glass = SGRGlassCapsuleInside(box, &glassKey, size, NO);
-        UIControl *button = (id)SGFirstView(box, ^BOOL(UIView *view) {
-            return [view isKindOfClass:UIControl.class];
-        });
-        if (button) SGRGlassBacks(glass, button);
+        backToolbarGlass(glass, nil);
     }
 }
 @end
@@ -1330,12 +1411,17 @@ static UIView *blockIn(UIView *layout, UIView *cover, UIView *fullbleed) {
         wash.locations = @[@0, @0.38, @1];
         wash.startPoint = CGPointMake(0.2, 0);
         wash.endPoint = CGPointMake(0.5, 0.92);
+        // Artwork preferences repaint the diagonal wash live. Scale the Kit's
+        // dissolve separately so the last third fades into the actual field.
+        CAGradientLayer *fade = [CAGradientLayer layer];
+        SGRHeroDissolve(fade, CGRectMake(0, 0, 1, 1), 1.0 / 3);
+        wash.mask = fade;
     }
     return self;
 }
 @end
 
-static void likedBackdrop(UIView *page, BOOL enabled) {
+static SGRLikedBackdrop *likedBackdrop(UIView *page, BOOL enabled) {
     static char key;
     SGRLikedBackdrop *backdrop = objc_getAssociatedObject(page, &key);
     if (!enabled) {
@@ -1343,14 +1429,15 @@ static void likedBackdrop(UIView *page, BOOL enabled) {
             [backdrop removeFromSuperview];
             objc_setAssociatedObject(page, &key, nil, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
         }
-        return;
+        return nil;
     }
-    if (!page || backdrop) return;
+    if (!page || backdrop) return backdrop;
     backdrop = [[SGRLikedBackdrop alloc] initWithFrame:page.bounds];
     // The field may be installed after the header. It always takes index zero.
     UIView *first = page.subviews.firstObject;
     [page insertSubview:backdrop atIndex:[first isKindOfClass:SGRArtworkField.class] ? 1 : 0];
     objc_setAssociatedObject(page, &key, backdrop, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
+    return backdrop;
 }
 
 static void applyHeader(UIView *layout) {
@@ -1432,7 +1519,7 @@ static void applyHeader(UIView *layout) {
     }
     CGSize resting = CGSizeMake(stacked.size.width, stackedHeight(info, block, rest, stacked.size.width));
     CGFloat reach = [info stackedPlacementForSize:resting pinnedTop:info.pinnedTop].titleTop + SGRHeaderInfoTitleRise;
-    likedBackdrop(page, needsFallback);
+    info.likedBackdrop = likedBackdrop(page, needsFallback);
     CGRect badge = CGRectZero;
     if (needsFallback) {
         // The native stack changes its bounds independently during collapse. Anchor to the title instead.
@@ -1448,7 +1535,6 @@ static void applyHeader(UIView *layout) {
     }
     info.likedBadge = SGRPlaceLikedArtwork(layout, layout, badge, SGRRadiusThumb);
     applyHero(layout, cover, plane, block, reach, stretch, beside, info);
-    if (!cover && info.window && modelString(viewModelOf(headerVC), @"playlistName")) SGRPlaylistShowPage(layout);
 
     // The header sits over the page's list, which is what scrolls; it moves and collapses as the list does.
     SGRPlaylistHero *hero = objc_getAssociatedObject(plane, &kHeroKey);

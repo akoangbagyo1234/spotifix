@@ -5,6 +5,7 @@
 #import "Core/SGCore.h"
 #import "Shared/Player/NowPlayingExtras.h"
 #import "Shared/Player/PlayerState.h"
+#import "Shared/Player/SGPlayerClock.h"
 #import "Shared/Player/SpeedPitch.h"
 
 // Read on whatever thread Spotify sets the info from, written on the main one.
@@ -23,6 +24,8 @@ static _Thread_local NSUInteger sg_suppressInfoChange;
 // A newer player clock wins over the last MediaPlayer setter. Read its live position
 // only on an actual resend, not on every report when nobody needs metadata.
 static atomic_bool sg_playerClockNewer;
+static atomic_uint_fast64_t sg_nativeClockRevision;
+static uint64_t sg_observedPublication; // main thread, like report delivery and resends
 static atomic_bool sg_hideExplicit;
 static NSArray<NSString *> *sg_animatedKeys;
 static char sg_artworkOwnerKey;
@@ -55,7 +58,10 @@ void SGNowPlayingSuppressInfoChange(void (^work)(void)) {
 @end
 @implementation SGExtrasClockObserver
 - (void)playerStateDidChange:(SPTPlayerState *)state {}
-- (void)playerStateDidReport:(SPTPlayerState *)state { atomic_store(&sg_playerClockNewer, true); }
+- (void)playerStateDidReport:(SPTPlayerState *)state {
+    sg_observedPublication = SGPlayerPublicationSerial();
+    atomic_store(&sg_playerClockNewer, true);
+}
 @end
 
 static void infoChanged(void) {
@@ -83,6 +89,29 @@ static BOOL trackIsExplicit(SPTPlayerTrack *track) {
         && ([@"true" isEqual:meta[@"is_explicit"]] || [@"true" isEqual:meta[@"is_19_plus"]]);
 }
 
+double SGNowPlayingResolveElapsed(id trackURI, double seconds, double anchor, double *rate) {
+    // The row already samples every report, including those inside its drift
+    // tolerance. Keep that sample without moving its deadline or making the
+    // extras observer read an expensive live position on ordinary reports.
+    static uint64_t revision;
+    static id uri;
+    static double last;
+    uint64_t current = atomic_load(&sg_nativeClockRevision);
+    if (!(seconds >= 0 && seconds * 1000 < (double)NSIntegerMax)) {
+        *rate = 0;
+        if (current == revision && uri) {
+            // An incoming song can have the same title as the last one.
+            seconds = (uri == trackURI || [uri isEqual:trackURI]) ? last : 0;
+        } else {
+            seconds = anchor >= 0 && anchor * 1000 < (double)NSIntegerMax ? anchor : 0;
+        }
+    }
+    revision = current;
+    if (uri != trackURI) uri = trackURI;
+    last = seconds;
+    return seconds;
+}
+
 // `stale` are an owner's old keys: the info the getter gives back can still carry them, and the hook puts
 // back only the extras that are current.
 void SGNowPlayingResend(NSArray *stale, NSDictionary *overrides) {
@@ -91,23 +120,28 @@ void SGNowPlayingResend(NSArray *stale, NSDictionary *overrides) {
     if (!info) return;
     if (stale.count) [info removeObjectsForKeys:stale];
     if (overrides.count) [info addEntriesFromDictionary:overrides];
+    NSNumber *elapsed = info[MPNowPlayingInfoPropertyElapsedPlaybackTime];
+    double anchor = elapsed.doubleValue;
     @synchronized (sg_lock) {
-        if (sg_clockAt > 0) {
+        if (elapsed && sg_clockAt > 0) {
+            anchor = sg_elapsed;
             info[MPNowPlayingInfoPropertyElapsedPlaybackTime] = @(sg_elapsed + sg_rate * (CFAbsoluteTimeGetCurrent() - sg_clockAt));
             info[MPNowPlayingInfoPropertyPlaybackRate] = @(sg_rate);
         }
     }
-    if (atomic_load(&sg_playerClockNewer) && info[MPNowPlayingInfoPropertyElapsedPlaybackTime]) {
+    // Another observer may resend the new line before our own report callback runs.
+    if (elapsed &&
+        (atomic_load(&sg_playerClockNewer) || sg_observedPublication != SGPlayerPublicationSerial())) {
         SPTPlayerState *state = SGPlayerState();
         if ([state.track.trackTitle isEqual:info[MPMediaItemPropertyTitle]]) {
             BOOL paused = state.isPaused;
-            double rate = paused ? 0 : state.playbackSpeed;
+            // A cover arriving mid-buffer must not restart the row's stopped clock.
+            double rate = SGPlayerClockRate(state);
             // position already runs forward at the effective speed, including the mod's.
             double seconds = paused ? state.positionAsOfTimestamp : state.position;
-            if (isfinite(rate) && rate >= 0 && isfinite(seconds) && seconds >= 0) {
-                info[MPNowPlayingInfoPropertyElapsedPlaybackTime] = @(seconds);
-                info[MPNowPlayingInfoPropertyPlaybackRate] = @(rate);
-            }
+            seconds = SGNowPlayingResolveElapsed(state.track.URI, seconds, anchor, &rate);
+            info[MPNowPlayingInfoPropertyElapsedPlaybackTime] = @(seconds);
+            info[MPNowPlayingInfoPropertyPlaybackRate] = @(rate);
         }
     }
     BOOL resending = sg_resendingExtras;
@@ -232,7 +266,10 @@ void SGNowPlayingSetHideExplicit(BOOL hide) {
         id title = info[MPMediaItemPropertyTitle];
         @synchronized (sg_lock) {
             if (info[MPNowPlayingInfoPropertyElapsedPlaybackTime]) {
-                if (!sg_resendingExtras && !sg_suppressInfoChange) atomic_store(&sg_playerClockNewer, false);
+                if (!sg_resendingExtras && !sg_suppressInfoChange) {
+                    atomic_store(&sg_playerClockNewer, false);
+                    atomic_fetch_add(&sg_nativeClockRevision, 1);
+                }
                 sg_elapsed = [info[MPNowPlayingInfoPropertyElapsedPlaybackTime] doubleValue];
                 // A rate left out runs at 1, as LockScreenLyrics.x reads it.
                 NSNumber *rate = info[MPNowPlayingInfoPropertyPlaybackRate];

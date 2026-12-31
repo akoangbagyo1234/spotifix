@@ -5,6 +5,7 @@
 #import "Redesigned/Kit/SGRKit.h"
 #import "Redesigned/Kit/SGRPlayingBarsView.h"
 #import "Redesigned/Kit/SGRCoverRead.h"
+#import "Redesigned/Theme/SGRTheme.h"
 #import "Album.h"
 #import "AlbumSpotifyCounts.h"
 #import "../shared/bars-player.h"
@@ -32,6 +33,13 @@ const CGFloat SGRSideMargin = 16, SGRRadiusArtwork = 12;
 BOOL SGRedesignedUI(void) { return YES; }
 BOOL SGRReduceMotion(void) { return NO; }
 BOOL SGRIncreaseContrast(void) { return NO; }
+atomic_bool SGRThemeActive;
+SGRThemePalette *SGRThemeForPage(NSString *page) { return nil; }
+SGRThemePalette *(*SGRThemeForView)(UIView *);
+void (*SGRThemeStyle)(UIView *, UIColor *, UIColor *);
+BOOL SGRRollingDigitsWatched(UILabel *label) { return NO; }
+void SGRRollingDigitsMovedToWindow(UILabel *label) {}
+void SGRRollingDigitsTextChanged(UILabel *label, NSAttributedString *before) {}
 UIColor *SGRAccent(void) { return UIColor.greenColor; }
 UIColor *SGRSecondary(void) { return UIColor.lightGrayColor; }
 UIColor *SGRHairline(void) { return UIColor.grayColor; }
@@ -42,7 +50,7 @@ UIFont *SGCategoryCappedFont(UIFontTextStyle style, UIFontWeight weight, UIConte
 UIFont *SGMonospacedDigitsFont(UIFont *font) { return [UIFont monospacedDigitSystemFontOfSize:font.pointSize weight:UIFontWeightRegular]; }
 UIColor *SGRAlbumFieldColor(UIView *view) { return nil; }
 UIColor *SGRAlbumResolvedColor(UIView *view) { return nil; }
-void SGRFieldStyleTrack(UIView *cell, UILabel *title, UIView *indicator, UIView *bars, UIView *row, UIColor *color) {}
+BOOL SGRFieldStyleTrack(UIView *cell, UILabel *title, UIView *indicator, UIView *bars, UIView *row, UIColor *color) { return NO; }
 static NSUInteger fieldResets;
 void SGRFieldForgetTrack(UIView *cell) { fieldResets++; }
 SGRLab SGRLabFromRGB(CGFloat red, CGFloat green, CGFloat blue) { return (SGRLab){0}; }
@@ -51,11 +59,7 @@ SGRLab SGRLabInSRGB(CGFloat L, CGFloat c, CGFloat hue) { return (SGRLab){L, 0, 0
 
 @interface _TtC32CreativeWorkPlatform_TemplateKit28CreativeWorkTemplateListView : UIView @end
 @implementation _TtC32CreativeWorkPlatform_TemplateKit28CreativeWorkTemplateListView @end
-UIView *SGRAlbumPageOf(UIView *view) {
-    for (; view; view = view.superview)
-        if ([view isKindOfClass:_TtC32CreativeWorkPlatform_TemplateKit28CreativeWorkTemplateListView.class]) return view;
-    return nil;
-}
+#include "AlbumPlace.inc"
 
 static NSUInteger passes, rowPasses, titlePasses, hierarchyChanges, animatedPasses, geometryAnimations, resizeAnimations;
 static __weak CALayer *watchRow, *watchCell;
@@ -163,7 +167,32 @@ static void check(UIView *page) {
     UIView *track = child(cell.contentView, RetrievalListStructuredData.class, cell.bounds, nil);
     UIView *slot = child(track, CreativeWorkRowSlotElementUI.class, track.bounds, nil);
     UIView *pad = child(slot, HorizontallyPaddedElementUI.class, slot.bounds, nil);
-    UIView *row = child(pad, _TtCE16Encore_LayoutKitO16EncoreFoundation6Encore7ListRow.class, pad.bounds, @"Components.UI.RetrievalRowElementUI_Loaded");
+    UIView *row = child(pad, _TtCE16Encore_LayoutKitO16EncoreFoundation6Encore7ListRow.class, pad.bounds, @"Components.UI.RetrievalRowElementUI");
+    // Initial load can fill Granular.Title on a ListRow pass without
+    // reconfiguring the cell. Only that row should request another pass.
+    UIView *loading = child(row, UIView.class, CGRectMake(16, 8, 310, 22), @"EncoreConsumerMobile.View.Granular.Title");
+    UILabel *late = child(loading, UILabel.class, loading.bounds, nil);
+    layout(cell);
+    // There is only one cell. No sibling can discover the new page for it.
+    HARNESS_CHECK(!SGRAlbumPageOf(cell) && !isPageCell(cell));
+    page.accessibilityIdentifier = @"CreativeWorkPlatform.CreativeWorkTemplateView";
+    HARNESS_CHECK(SGRAlbumPageOf(cell) == page && isPageCell(cell));
+    wakeUnnamedAlbumRows(page);
+    HARNESS_CHECK(cell.layer.needsLayout);
+    layout(cell);
+    wakeUnnamedAlbumRows(page);
+    HARNESS_CHECK(!cell.layer.needsLayout);
+    [row setNeedsLayout];
+    [row layoutIfNeeded];
+    HARNESS_CHECK(!cell.layer.needsLayout);
+    late.text = @"First";
+    [row setNeedsLayout];
+    [row layoutIfNeeded];
+    HARNESS_CHECK(cell.layer.needsLayout);
+    layout(cell);
+    HARNESS_CHECK(!numbers || find(row, NSClassFromString(@"SGROrdinal")));
+    [loading removeFromSuperview];
+    row.accessibilityIdentifier = @"Components.UI.RetrievalRowElementUI_Loaded";
     UIView *box = child(row, _TtCC36CreativeWorkPlatform_RetrievalRowKit21RetrievalRowElementUI9TitleView.class, CGRectMake(16, 8, 310, 22), nil);
     UILabel *title = child(box, UILabel.class, box.bounds, nil);
     title.text = @"First";
@@ -181,7 +210,8 @@ static void check(UIView *page) {
     UILabel *number = find(row, ordinal);
     if (numbers) {
         HARNESS_CHECK(number);
-        HARNESS_CHECK([number.text isEqual:@"1"] && number.frame.origin.x == 16 && number.frame.size.width == 14);
+        HARNESS_CHECK([number.text isEqual:@"1"]);
+        HARNESS_CHECK(number.frame.origin.x == 16 && number.frame.size.width == 14);
     } else HARNESS_CHECK(!number);
     UILabel *count = nil;
     for (UILabel *v in row.subviews)
@@ -220,6 +250,37 @@ static void check(UIView *page) {
     for (UIView *v in @[menu, count])
         HARNESS_CHECK(fabs(CGRectGetMidY([v convertRect:v.bounds toView:cell]) - expanded / 2) <= .5);
     HARNESS_CHECK([cell preferredLayoutAttributesFittingAttributes:natural].size.height == expanded);
+
+    // A second native pass updates the available width but measures the labels
+    // with our multiline limit still installed. The count keeps the same edge.
+    for (NSUInteger pass = 0; pass < 6; pass++) {
+        CGFloat inset = pass % 2 ? 0 : 4;
+        title.frame = CGRectMake(0, inset, 310 - inset, title.bounds.size.height);
+        artist.frame = CGRectMake(16, 0, 294 - inset, artist.bounds.size.height);
+        layout(cell);
+        HARNESS_CHECK(title.numberOfLines == 0 && artist.numberOfLines == 0);
+        HARNESS_CHECK([cell preferredLayoutAttributesFittingAttributes:natural].size.height == expanded);
+        HARNESS_CHECK(CGRectEqualToRect([title convertRect:title.bounds toView:cell], heading));
+        HARNESS_CHECK(CGRectEqualToRect([artist convertRect:artist.bounds toView:cell], credit));
+    }
+
+    // A rebind can start with only the title or subtitle owner laying out.
+    UIFont *font = title.font;
+    title.font = [font fontWithSize:font.pointSize + 1];
+    [box setNeedsLayout];
+    [box layoutIfNeeded];
+    HARNESS_CHECK(cell.layer.needsLayout);
+    layout(cell);
+    HARNESS_CHECK(title.numberOfLines == 0 && [cell preferredLayoutAttributesFittingAttributes:natural].size.height > expanded);
+    title.font = font;
+    layout(cell);
+    HARNESS_CHECK([cell preferredLayoutAttributesFittingAttributes:natural].size.height == expanded);
+    artist.text = @"Artist";
+    [line setNeedsLayout];
+    [line layoutIfNeeded];
+    HARNESS_CHECK(cell.layer.needsLayout);
+    layout(cell);
+    HARNESS_CHECK(artist.numberOfLines == 1 && [cell preferredLayoutAttributesFittingAttributes:natural].size.height == taller);
     menu.frame = originalMenu;
     artist.text = @"Artist";
     title.text = @"First";
@@ -230,6 +291,22 @@ static void check(UIView *page) {
     HARNESS_CHECK(box.clipsToBounds && line.clipsToBounds && title.numberOfLines == 1 && artist.numberOfLines == 1);
     picture = find(row, UIImageView.class);
     HARNESS_CHECK(picture.image && badge.alpha == 0);
+    // Empty content must release every decoration even when our own labels
+    // still have text. A child-only layout can then load the same row again.
+    title.text = nil;
+    artist.text = @"  ";
+    layout(cell);
+    HARNESS_CHECK(!number.superview && !count.superview && !picture.superview && badge.alpha == 1);
+    HARNESS_CHECK(CGRectEqualToRect(title.frame, box.bounds) && CGAffineTransformIsIdentity(line.transform));
+    layout(cell);
+    title.text = @"First";
+    artist.text = @"Artist";
+    [box setNeedsLayout];
+    [box layoutIfNeeded];
+    HARNESS_CHECK(cell.layer.needsLayout);
+    layout(cell);
+    picture = find(row, UIImageView.class);
+    HARNESS_CHECK(picture.image && badge.alpha == 0 && count.superview == row && (!numbers || number.superview == row));
     SGRAlbumSetArtist(page, @"Artist");
     layout(cell);
     UICollectionViewLayoutAttributes *attr = [cell preferredLayoutAttributesFittingAttributes:[layoutSpec layoutAttributesForItemAtIndexPath:path]];
@@ -355,6 +432,16 @@ static void check(UIView *page) {
     HARNESS_CHECK(title.numberOfLines == 0 && artist.numberOfLines == 0);
     HARNESS_CHECK(CGRectGetMaxX([title convertRect:title.bounds toView:row]) == (numbers ? 324 : 344));
     HARNESS_CHECK(CGRectGetMaxX([artist convertRect:artist.bounds toView:row]) == (numbers ? 324 : 344));
+    NSString *rtlTitle = title.text, *rtlArtist = artist.text;
+    title.text = artist.text = nil;
+    layout(cell);
+    HARNESS_CHECK(title.numberOfLines == 1 && artist.numberOfLines == 1 && box.clipsToBounds && line.clipsToBounds);
+    HARNESS_CHECK(!number.superview && CGAffineTransformIsIdentity(line.transform));
+    HARNESS_CHECK(CGRectEqualToRect(title.frame, box.bounds) && CGRectEqualToRect(artist.frame, line.bounds));
+    title.text = rtlTitle;
+    artist.text = rtlArtist;
+    layout(cell);
+    HARNESS_CHECK(title.numberOfLines == 0 && artist.numberOfLines == 0);
     [cell prepareForReuse];
     HARNESS_CHECK(title.numberOfLines == 1 && artist.numberOfLines == 1 && CGAffineTransformIsIdentity(line.transform));
     if (numbers) checkPlaying(YES);
@@ -396,6 +483,9 @@ static void check(UIView *page) {
     host.traitOverrides.displayScale = 2;
     host.traitOverrides.preferredContentSizeCategory = UIContentSizeCategoryLarge;
     UIView *page = child(host.view, _TtC32CreativeWorkPlatform_TemplateKit28CreativeWorkTemplateListView.class, CGRectMake(0, 0, 390, 300), nil);
+    // The header can arrive before the template gets its identifier. The
+    // track index and play counts must survive without a second header pass.
+    HARNESS_CHECK(!SGRAlbumPageOf(page));
     SGRAlbumSetTitle(page, @"Album");
     if (!SGFlag(SGRKeyAlbumTrackNumbers, NO)) dispatch_async(dispatch_get_main_queue(), ^{ check(page); });
     else [SGRAlbumSpotifyCountsStore() loadTrackIndex:[SGAlbumQueuePage albumURI:host] completion:^(SGRAlbumTrackIndex *index) {

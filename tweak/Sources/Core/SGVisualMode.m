@@ -1,9 +1,11 @@
 #import "SGVisualMode.h"
 #import "SGUIMode.h"
+#import <stdatomic.h>
 
 // Match the layout hooks' launch snapshot. A pending restart must never give
 // newly mounted cells a different palette from the bars already on screen.
 static SGVisualMode sg_modeAtLaunch;
+static _Atomic(NSInteger) sg_automaticMode = -1;
 
 __attribute__((constructor)) static void sg_captureVisualMode(void) {
     id value = [NSUserDefaults.standardUserDefaults objectForKey:SGKeyVisualMode];
@@ -13,32 +15,43 @@ __attribute__((constructor)) static void sg_captureVisualMode(void) {
         sg_modeAtLaunch = (SGVisualMode)index;
 }
 
-SGVisualMode SGCurrentVisualMode(void) { return sg_modeAtLaunch; }
+SGVisualMode SGCurrentVisualMode(void) {
+    NSInteger mode = atomic_load_explicit(&sg_automaticMode, memory_order_relaxed);
+    return mode < 0 ? sg_modeAtLaunch : (SGVisualMode)mode;
+}
+
+void SGSetAutomaticVisualMode(NSInteger mode) {
+    if (mode < 0 || mode >= SGModeCount || !SGRedesignedUI()) mode = -1;
+    SGVisualMode previous = SGCurrentVisualMode();
+    atomic_store_explicit(&sg_automaticMode, mode, memory_order_relaxed);
+    if (previous != SGCurrentVisualMode())
+        [NSNotificationCenter.defaultCenter postNotificationName:SGVisualModeDidChange object:nil];
+}
 
 // Pair by stable mode ID, never by the current order of the shader library.
-// Three existing styles keep their original controls and saved strength keys.
+// The three shared films keep their original IDs and strength keys.
 const SGCinemaStyle *SGModeCinema(SGVisualMode mode) {
     static const SGCinemaStyle styles[SGModeCount] = {
-        [SGModeAfterHours] = {@"After Hours", @"After Hours", @"CinemaCards/midnight.jpg", 0x0C2D31, 0x9A3044, 0x71F9E3, SGModeBubbles},
-        [SGModeLastRide] = {@"Fallen Angels", @"Last Ride", @"CinemaCards/ride.jpg", 0x052623, 0x17684A, 0xADFFD1, SGModeSundown},
-        [SGModeNightWatch] = {@"Heat", @"Night Watch", @"CinemaCards/watch.jpg", 0x101F32, 0x214880, 0xA8D9FF, SGModePeriapsis},
-        [SGModeTwistContest] = {@"Pulp Fiction", @"Twist Contest", @"CinemaCards/case.jpg", 0x390E22, 0x873042, 0xFFE49A, SGModeTokyoStereo},
-        [SGModeTheSignal] = {@"The Batman", @"The Signal", @"CinemaCards/knight.jpg", 0x1E1615, 0x872C0D, 0xFFB060, SGModeDigitalRain},
-        [SGModeBlueSession] = {@"Cowboy Bebop", @"Blue Session", @"CinemaCards/blue.jpg", 0x20152F, 0x48448D, 0xFFCB83, SGModeAurora},
-        [SGModeBlackout] = {@"Neon Genesis Evangelion", @"After the Blackout", @"CinemaCards/tide.jpg", 0x130F29, 0x453767, 0xFF9B65, SGModeNightCity},
-        [SGModeOctoberFlight] = {@"Snoopy", @"Snoopy - October Flight", @"CinemaCards/flying.jpg", 0x132545, 0x285181, 0xFFCD70, SGModeAurora},
-        [SGModeSixthStation] = {@"Spirited Away", @"Sixth Station", @"CinemaCards/crossing.jpg", 0x142D37, 0x276279, 0xFFEDBC, SGModeNightCity},
-        [SGModeJellyfishJam] = {@"SpongeBob SquarePants", @"Jellyfish Jam", @"CinemaCards/jellyjam.jpg", 0x04294D, 0x085880, 0x72FFE4, SGModeBubbles},
-        [SGModeWingsOfLight] = {@"The End of Evangelion", @"Wings of Light", @"CinemaCards/wings.jpg", 0x1B143B, 0x503775, 0xE5C6FF, SGModePeriapsis},
-        [SGModeWildfire] = {@"Portrait of a Lady on Fire", @"Wildfire", @"CinemaCards/ember.jpg", 0x2A1513, 0x814626, 0xFFD08F, SGModeAurora},
-        [SGModeLastFloor] = {@"The Shining", @"Last Floor", @"CinemaCards/floor.jpg", 0x36100B, 0x8C2C14, 0xFFBC6E, SGModeLunaXP},
-        [SGModeCaravan] = {@"Whiplash", @"Caravan", @"CinemaCards/rim.jpg", 0x211510, 0x59402C, 0xFFCC75, SGModeDigitalRain},
-        [SGModeTimeSignal] = {@"Back to the Future", @"Time Signal", @"CinemaCards/circuit.jpg", 0x191818, 0x672713, 0x70FF99, SGModePixelCity},
-        [SGModeArrakis] = {@"Dune Part Two", @"Arrakis", @"CinemaCards/whisper.jpg", 0x301C17, 0x855027, 0xFFD58C, SGModeSundown},
-        [SGModeTotem] = {@"Inception", @"Totem", @"CinemaCards/pin.jpg", 0x1A2527, 0x33474E, 0xEDC3A1, SGModePeriapsis},
-        [SGModeNightCity] = {@"Blade Runner 2049", @"Joi · The Bridge", @"Modes/NightCityBridge.png", 0, 0, 0, SGModeNightCity},
-        [SGModePeriapsis] = {@"Interstellar", @"Periapsis", @"CinemaCards/orbit.jpg", 0, 0, 0, SGModePeriapsis},
-        [SGModeDigitalRain] = {@"The Matrix", @"Bullet Time", @"CinemaCards/glass.jpg", 0x010906, 0x09291D, 0x62FF91, SGModeDigitalRain},
+        [SGModeAfterHours] = {@"After Hours", @"After Hours", @"CinemaCards/midnight.jpg", 0x0C2D31, 0x71F9E3},
+        [SGModeLastRide] = {@"Fallen Angels", @"Last Ride", @"CinemaCards/ride.jpg", 0x052623, 0xADFFD1},
+        [SGModeNightWatch] = {@"Heat", @"Night Watch", @"CinemaCards/watch.jpg", 0x101F32, 0xA8D9FF},
+        [SGModeTwistContest] = {@"Pulp Fiction", @"Twist Contest", @"CinemaCards/case.jpg", 0x390E22, 0xFFE49A},
+        [SGModeTheSignal] = {@"The Batman", @"The Signal", @"CinemaCards/knight.jpg", 0x1E1615, 0xFFB060},
+        [SGModeBlueSession] = {@"Cowboy Bebop", @"Blue Session", @"CinemaCards/blue.jpg", 0x20152F, 0xFFCB83},
+        [SGModeBlackout] = {@"Neon Genesis Evangelion", @"After the Blackout", @"CinemaCards/tide.jpg", 0x130F29, 0xFF9B65},
+        [SGModeOctoberFlight] = {@"Snoopy", @"Snoopy - October Flight", @"CinemaCards/flying.jpg", 0x132545, 0xFFCD70},
+        [SGModeSixthStation] = {@"Spirited Away", @"Sixth Station", @"CinemaCards/crossing.jpg", 0x142D37, 0xFFEDBC},
+        [SGModeJellyfishJam] = {@"SpongeBob SquarePants", @"Jellyfish Jam", @"CinemaCards/jellyjam.jpg", 0x04294D, 0x72FFE4},
+        [SGModeWingsOfLight] = {@"The End of Evangelion", @"Wings of Light", @"CinemaCards/wings.jpg", 0x1B143B, 0xE5C6FF},
+        [SGModeWildfire] = {@"Portrait of a Lady on Fire", @"Wildfire", @"CinemaCards/ember.jpg", 0x2A1513, 0xFFD08F},
+        [SGModeLastFloor] = {@"The Shining", @"Last Floor", @"CinemaCards/floor.jpg", 0x36100B, 0xFFBC6E},
+        [SGModeCaravan] = {@"Whiplash", @"Caravan", @"CinemaCards/rim.jpg", 0x211510, 0xFFCC75},
+        [SGModeTimeSignal] = {@"Back to the Future", @"Time Signal", @"CinemaCards/circuit.jpg", 0x191818, 0x70FF99},
+        [SGModeArrakis] = {@"Dune Part Two", @"Arrakis", @"CinemaCards/whisper.jpg", 0x301C17, 0xFFD58C},
+        [SGModeTotem] = {@"Inception", @"Totem", @"CinemaCards/pin.jpg", 0x1A2527, 0xEDC3A1},
+        [SGModeNightCity] = {@"Blade Runner 2049", @"Joi · The Bridge", @"Modes/NightCityBridge.png", 0, 0},
+        [SGModePeriapsis] = {@"Interstellar", @"Periapsis", @"CinemaCards/orbit.jpg", 0, 0},
+        [SGModeDigitalRain] = {@"The Matrix", @"Bullet Time", @"CinemaCards/glass.jpg", 0x010906, 0x62FF91},
     };
     if ((NSUInteger)mode >= SGModeCount || !styles[mode].poster) return NULL;
     return &styles[mode];
@@ -192,9 +205,13 @@ static UIImage *modePhoto(NSBundle *bundle, SGVisualMode mode, CGFloat maxHeight
     if (movie) return cinemaStill(photo, mode, maxHeight, aspect);
 
     CGImageRef source = photo.CGImage;
-    CGFloat width = CGImageGetWidth(source);
-    CGRect frame = photoFrame(mode, width, CGImageGetHeight(source), aspect);
-    if (frame.size.width == width) return photo;
+    CGFloat width = CGImageGetWidth(source), height = CGImageGetHeight(source);
+    // Scaling to an integral thumbnail width can round the height up.
+    // Trim any extra rows in the same pixel crop as the horizontal framing.
+    CGFloat cropHeight = maxHeight ? MIN(height, floor(maxHeight * photo.scale)) : height;
+    CGRect frame = photoFrame(mode, width, cropHeight, aspect);
+    if (frame.size.width == width && cropHeight == height) return photo;
+    frame.origin.y = floor((height - cropHeight) / 2);
     CGImageRef view = CGImageCreateWithImageInRect(source, frame);
     if (!view) return photo;
     photo = [UIImage imageWithCGImage:view scale:photo.scale orientation:photo.imageOrientation];
@@ -211,15 +228,16 @@ UIImage *SGModePickerPhoto(NSBundle *bundle, SGVisualMode mode) {
 }
 
 UIImage *SGModeActivePhoto(NSBundle *bundle) {
-    if (!bundle || !sg_modeAtLaunch) return nil;
-    // Share one frame and let iOS evict it under memory pressure when no view needs it.
+    SGVisualMode mode = SGCurrentVisualMode();
+    if (!bundle || !mode) return nil;
+    // Keep the current and previous frames through a temporary album change.
     static dispatch_once_t once;
     static NSCache<NSString *, UIImage *> *cache;
-    dispatch_once(&once, ^{ cache = [NSCache new]; });
-    NSString *name = SGModeWallpaperName(sg_modeAtLaunch);
+    dispatch_once(&once, ^{ cache = [NSCache new]; cache.countLimit = 2; });
+    NSString *name = SGModeWallpaperName(mode);
     UIImage *photo = [cache objectForKey:name];
     if (!photo) {
-        photo = modePhoto(bundle, sg_modeAtLaunch, 0, 1.0);
+        photo = modePhoto(bundle, mode, 0, 1.0);
         if (photo) [cache setObject:photo forKey:name];
     }
     return photo;

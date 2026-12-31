@@ -12,6 +12,7 @@
 //              the log says whether the cover took that room back, PASS or FAIL
 //     immersive the lyrics left alone: what fades, where the lines go, the tap that brings the controls
 //              back, a scroll and the thumbnail; the log says PASS or FAIL
+//     immersive-mode  the separate menu action, synced and missing lyrics, VoiceOver exit and restoration
 //     artwork  issue #58: tracks change while the covers on screen and the picture server lag behind,
 //              checked by color at the end of each step; the log says PASS or FAIL
 //     landscape the landscape lyrics at 3 s, a line's meanings over them, a pause and a resume; each
@@ -60,6 +61,8 @@
 #import <OSLog/OSLog.h>
 #import <MediaPlayer/MediaPlayer.h>
 #import "Redesigned/Kit/SGRGlass.h"
+#import "Redesigned/Kit/SGRModeFinish.h"
+#import "mode-launch.h"
 #import <UIKit/UIKit.h>
 CALayer *SGBackgroundSceneIn(UIView *container) { return nil; }
 #import "../reduce-motion-fixture.h"
@@ -77,6 +80,7 @@ CALayer *SGBackgroundSceneIn(UIView *container) { return nil; }
 #import "Shared/Lyrics/Lyrics.h"
 #import "Shared/Sing/Sing.h"
 #import "Redesigned/Player/Player.h"
+#import "Redesigned/Player/PlayerLayout.h"
 #import "Redesigned/Player/PlayerBackgroundSheet.h"
 #import "Core/SGDataRoot.h"
 #import <PhotosUI/PhotosUI.h>
@@ -95,11 +99,13 @@ CALayer *SGBackgroundSceneIn(UIView *container) { return nil; }
 #import "Redesigned/Kit/SGRPalette.h"
 #import "Redesigned/Lyrics/MeaningSheet.h"
 #import "Redesigned/Lyrics/SGRKaraokeView.h"
+#import "../immersive/session.h"
 #import "Core/SGPrefs.h"
 #import "Core/SGPowerMode.h"
 #import "Core/SGViewTree.h"
 #import "Redesigned/Kit/SGRFluid.h"
 #import "Settings/SGModPage.h"
+#import "Settings/SGSettingsIndex.h"
 #import "Redesigned/Lyrics/LyricsLook.h"
 #import "Redesigned/Lyrics/LyricsText.h"
 #import "Shared/Player/PlayerSettings.h"
@@ -202,6 +208,7 @@ BOOL SGRHarnessLookupReady(NSString *uri);
 void SGRHarnessDeliverLookups(NSString *uri);
 void SGRHarnessClearTrack(void);
 void SGRHarnessReportAlbum(NSString *uri);
+void SGRHarnessReportOnly(void);
 // ../tabbar/touch.m: a finger's touches, through UIKit's own recognizers.
 #import "../tabbar/touch.h"
 extern UICollectionViewCell *SGHarnessSelectableCover(UICollectionView *covers, Class cellClass);
@@ -942,7 +949,9 @@ static CGFloat sliderHighlightShift;
 @end
 
 // The play button's view, which PlayerControls.x hooks for its tap.
-@interface _TtC28EncoreConsumerMobile_BaseKit14PlayButtonView : UIView @end
+@interface _TtC28EncoreConsumerMobile_BaseKit14PlayButtonView : UIView
+- (void)uiButtonTapped;
+@end
 @implementation _TtC28EncoreConsumerMobile_BaseKit14PlayButtonView
 - (void)uiButtonTapped {}
 @end
@@ -1248,7 +1257,11 @@ static void loadLyrics(void) {
         SGSetEnabled(SGKeyRedesign,redesign); // Later: the stored page changes, the running hooks do not.
         HARNESS_CHECK(SGRedesignedUIStored() == redesign);
         if (redesign) {
-            UIView *preview = [SGRPlayerSettingsPage(@[SGRPlayerButtonsSection()]) valueForKey:@"preview"];
+            UIViewController *page = SGRPlayerSettingsPage(@[SGRPlayerButtonsSection()]);
+            HARNESS_CHECK(!page.isViewLoaded && ![page valueForKey:@"preview"]);
+            [page loadViewIfNeeded];
+            UIView *preview = [page valueForKey:@"preview"];
+            HARNESS_CHECK(preview && [page valueForKey:@"backgrounds"]);
             UITableViewCell *cell = [[NSClassFromString(@"SGRPlayerButtonsCell") alloc] initWithStyle:UITableViewCellStyleDefault reuseIdentifier:nil];
             UIButton *video = [[cell valueForKey:@"chips"] lastObject];
             [preview performSelector:@selector(reloadLook)];
@@ -1678,6 +1691,12 @@ static void loadLyrics(void) {
         }, ^{
             [self checkPlaceholder:previewShell title:titleElement band:band];
         });
+        return YES;
+    }
+    if ([scenario() isEqual:@"immersive-mode"]) {
+        HarnessWhen(@"active player with synced lyrics", ^BOOL{
+            return host.window && UIApplication.sharedApplication.applicationState == UIApplicationStateActive && SGRPlayerLyricsAvailable();
+        }, ^{ SGCheckImmersiveSession(root, player); });
         return YES;
     }
     if ([scenario() isEqual:@"lyrics-open"]) {
@@ -2233,9 +2252,22 @@ static void loadLyrics(void) {
                 HARNESS_CHECK(CGRectGetMinY(slot) > CGRectGetMaxY([host convertRect:artist.bounds fromView:artist]));
                 HARNESS_CHECK(CGRectGetMaxY(slot) <= CGRectGetMidY(rail) - 8 && CGRectGetMinX(slot) == row.origin.x);
                 HARNESS_CHECK(CGRectIsNull(SGRPlayerVisibleClipLineIn(host)) == ![scenario() hasSuffix:@"-clip"]);
+                if ([scenario() hasSuffix:@"-clip"]) {
+                    covers.alpha = 0;
+                    HARNESS_CHECK(line.userInteractionEnabled && words.text.length && !CGRectIsNull(SGRPlayerVisibleClipLineIn(host)));
+                    covers.alpha = 1;
+                }
                 HARNESS_CHECK([words.attributedText attribute:NSShadowAttributeName atIndex:0 effectiveRange:nil]);
                 HARNESS_CHECK([line pointInside:CGPointMake(6, 8) withEvent:nil]);
                 HARNESS_CHECK(![line pointInside:[line convertPoint:CGPointMake(36, 1) fromView:durationView] withEvent:nil]);
+                HARNESS_CHECK([[(NSTimer *)[line valueForKey:@"timer"] fireDate] timeIntervalSinceNow] > 50);
+                extern NSNotificationName const SGPlayerSpeedDidChangeNotification;
+                [SGPlayerState() setValue:@2 forKey:@"playbackSpeed"];
+                [NSNotificationCenter.defaultCenter postNotificationName:SGPlayerSpeedDidChangeNotification object:nil];
+                NSTimeInterval faster = [[(NSTimer *)[line valueForKey:@"timer"] fireDate] timeIntervalSinceNow];
+                HARNESS_CHECK(faster > 25 && faster < 32);
+                [SGPlayerState() setValue:@1 forKey:@"playbackSpeed"];
+                [NSNotificationCenter.defaultCenter postNotificationName:SGPlayerSpeedDidChangeNotification object:nil];
                 HARNESS_CHECK([[(NSTimer *)[line valueForKey:@"timer"] fireDate] timeIntervalSinceNow] > 50);
                 NSArray *sheet = SGKaraokeLinesForTrack(SGKaraokePlayingTrack());
                 SGRHarnessPlayFrom(60200);
@@ -2259,9 +2291,16 @@ static void loadLyrics(void) {
                 HARNESS_CHECK(!line.userInteractionEnabled && ![line valueForKey:@"timer"]);
                 SGKaraokeKeepLines(@"harness", sheet);
                 [NSNotificationCenter.defaultCenter postNotificationName:SGKaraokeLinesKeptNotification object:@"harness"];
-                HARNESS_CHECK(line.userInteractionEnabled && [line accessibilityActivate]);
+                HARNESS_CHECK(line.userInteractionEnabled);
+                SGSetEnabled(SGRKeyPlayerLyricLine, NO);
+                [NSNotificationCenter.defaultCenter postNotificationName:SGRPlayerLyricLineChangedNotification object:nil];
+                HARNESS_CHECK(!line.superview && ![line valueForKey:@"timer"] && !SGRPlayerLyricLineOn());
+                SGSetEnabled(SGRKeyPlayerLyricLine, YES);
+                [NSNotificationCenter.defaultCenter postNotificationName:SGRPlayerLyricLineChangedNotification object:nil];
+                UIView *restored = firstOfClass(host, @"SGRLyricLineView");
+                HARNESS_CHECK(restored.userInteractionEnabled && restored.accessibilityLabel.length && [restored accessibilityActivate]);
                 afterState(PLAYER_GATE(SGRPlayerLyricsOpen() && !SGRPlayerIsTransitioning()), ^{
-                    HARNESS_CHECK(!line.userInteractionEnabled && ![line valueForKey:@"timer"]);
+                    HARNESS_CHECK(!restored.userInteractionEnabled && ![restored valueForKey:@"timer"]);
                     NSLog(@"[harness] %@ checks: 1 of 1 right -- PASS", scenario());
                     exit(0);
                 });
@@ -3564,6 +3603,34 @@ static BOOL motionDeepensDown(NSURL *file, NSString **detail) {
             HARNESS_CHECK(timer.valid && timer.timeInterval >= 1.0 / 6 && timer.tolerance > 0);
             [timer fire];
             HARNESS_CHECK([motionView() valueForKey:@"_liveItem"] == held.currentItem);
+            [SGPlayerState() setValue:@YES forKey:@"isBuffering"];
+            SGRHarnessReportOnly();
+            HARNESS_CHECK(held.rate == 0 && !timer.valid && ![motionView() valueForKey:@"_liveTimer"]);
+            HARNESS_CHECK(![motionView() valueForKey:@"_liveItem"] && ![motionView() valueForKey:@"_liveOutput"]);
+            [SGPlayerState() setValue:@NO forKey:@"isBuffering"];
+            SGRHarnessReportOnly();
+            timer = [motionView() valueForKey:@"_liveTimer"];
+            HARNESS_CHECK(player() == held && held.rate > 0 && timer.valid);
+            SGRHarnessReportOnly();
+            HARNESS_CHECK(timer == [motionView() valueForKey:@"_liveTimer"]);
+            // Another window can keep the app active while this one deactivates.
+            // UIKit may still report foreground-active during willDeactivate.
+            NSNotificationCenter *center = NSNotificationCenter.defaultCenter;
+            UIScene *scene = motionView().window.windowScene;
+            HARNESS_CHECK(scene && SGViewForegroundActive(motionView()));
+            [timer fire];
+            [center postNotificationName:UISceneWillDeactivateNotification object:scene];
+            HARNESS_CHECK(!SGViewForegroundActive(motionView()) && player() == held && held.rate == 0 && !timer.valid);
+            HARNESS_CHECK(![motionView() valueForKey:@"_liveItem"] && ![motionView() valueForKey:@"_liveOutput"]);
+            [SGPlayerState() setValue:@YES forKey:@"isBuffering"];
+            SGRHarnessReportOnly();
+            [SGPlayerState() setValue:@NO forKey:@"isBuffering"];
+            SGRHarnessReportOnly();
+            HARNESS_CHECK(held.rate == 0 && ![motionView() valueForKey:@"_liveTimer"]);
+            HARNESS_CHECK(![motionView() valueForKey:@"_firstFrameDeadline"]);
+            [center postNotificationName:UISceneDidActivateNotification object:scene];
+            timer = [motionView() valueForKey:@"_liveTimer"];
+            HARNESS_CHECK(SGViewForegroundActive(motionView()) && player() == held && held.rate > 0 && timer.valid);
             // With no decoded frame to show, the deadline must span uninterrupted visible time.
             waitingLayer = [motionView() valueForKey:@"_clip"];
             waitingLayer.player = nil;
@@ -4501,12 +4568,55 @@ static void installSettingsWorkProbes(void) {
     }));
 }
 
+// Search reads a real Player page for its rows. Its preview and background control belong to the displayed page only.
+static void checkPlayerSearch(void) {
+    NSUserDefaults *defaults = NSUserDefaults.standardUserDefaults;
+    id saved = [defaults objectForKey:SGKeySearchRecents];
+    SGSearchForgetRecents();
+    __block SGModPage *built;
+    SGModRow *player = SGSearchIdentified(SGPageRow(@"Player", ^UIViewController *{
+        built = (SGModPage *)SGRPlayerSettingsPage(@[SGRPlayerButtonsSection()]);
+        return built;
+    }), @"page.player.redesigned");
+    SGModPage *root = [[SGModPage alloc] initWithTitle:@"Spotifix" intro:nil sections:@[SGSection(nil, @[player])] footer:nil];
+    SGSettingsIndex *index = [SGSettingsIndex new];
+    [index startWithRoot:root];
+    HARNESS_CHECK([index step] && built && !built.isViewLoaded && ![built valueForKey:@"preview"] && ![built valueForKey:@"backgrounds"]);
+    SGSettingsHit *queue = [index hitsForQuery:@"Queue"].firstObject;
+    SGSettingsHit *size = [index hitsForQuery:@"Lyrics line size"].firstObject;
+    HARNESS_CHECK(([queue.place isEqual:@[player.searchIdentifier, SGRKeyPlayerQueueStyle]]));
+    HARNESS_CHECK(([size.place isEqual:@[player.searchIdentifier, SGRKeyPlayerLyricLine @".small"]]));
+    for (NSString *option in @[@"Spotify", @"Apple Music"]) HARNESS_CHECK([[index hitsForQuery:option] containsObject:queue]);
+    for (NSString *option in @[@"Compact", @"19 pt", @"17 pt"]) HARNESS_CHECK([[index hitsForQuery:option] containsObject:size]);
+    [index rememberPlace:queue.place];
+    [index rememberPlace:size.place];
+    [index stop];
+
+    built = nil;
+    index = [SGSettingsIndex new];
+    [index startWithRoot:root recentsOnly:YES];
+    HARNESS_CHECK([index step] && ![index step] && built && !built.isViewLoaded && ![built valueForKey:@"preview"] && ![built valueForKey:@"backgrounds"]);
+    NSArray<SGSettingsHit *> *recent = index.recentHits;
+    HARNESS_CHECK(recent.count == 2 && [recent[0].place isEqual:size.place] && [recent[1].place isEqual:queue.place]);
+    for (SGSettingsHit *hit in recent) {
+        HARNESS_CHECK(!hit.opens && hit.open);
+        SGModPage *page = (SGModPage *)hit.open();
+        HARNESS_CHECK([page isKindOfClass:NSClassFromString(@"SGRPlayerPage")]);
+        SGModRow *target = nil;
+        for (SGModSection *section in page.sections) for (SGModRow *row in section.rows)
+            if ([row.title isEqual:hit.title]) target = row;
+        HARNESS_CHECK([target.searchIdentifier isEqual:hit.place.lastObject]);
+    }
+    [defaults setObject:saved forKey:SGKeySearchRecents];
+}
+
 // The redesign's Player page over the player, with the clip of `motion` in. Song without a clip: what it reads from
 // the two switches, and each choice leaving the other off at every write; the pinned card, its demo, and that neither
 // sends the player anything; the card refreshed for another track with late answers dropped, paused while the page
 // is covered, stopped once it is closed; the Buttons chips; and the card and the chips laid out whole at narrow widths
 // and the largest text.
 - (void)runSettingsChecks {
+    checkPlayerSearch();
     HARNESS_CHECK(SGRPlayerBackground() == SGRPlayerBackgroundAnimated &&
                   SGRPlayerArtworkBackground() == SGRPlayerBackgroundAnimated &&
                   ![NSUserDefaults.standardUserDefaults objectForKey:SGRKeyPlayerBackground]);
@@ -4668,7 +4778,7 @@ static void installSettingsWorkProbes(void) {
             [nav.view layoutIfNeeded];
             NSIndexPath *linePath = pathOf(rowTitled(@"Lyrics Line"));
             SGModRow *size = rowTitled(@"Lyrics line size");
-            HARNESS_CHECK([size.waitsOn isEqual:SGRKeyPlayerLyricLine]);
+            HARNESS_CHECK(rowTitled(@"Lyrics Line").changed && [size.waitsOn isEqual:SGRKeyPlayerLyricLine]);
             HARNESS_CHECK(size && linePath && [pathOf(size) isEqual:[NSIndexPath indexPathForRow:linePath.row + 1 inSection:linePath.section]]);
             HARNESS_CHECK(([size.menu isEqual:@[@"Compact", @"19 pt", @"17 pt"]]));
             size.chosen(size.menu.count - 1);
@@ -4713,6 +4823,25 @@ static void installSettingsWorkProbes(void) {
     when(^BOOL { return SGRPlayerMotionShowing(); }, ^{ open(); });
     when(^BOOL { return settingsPresented && motionOn() != nil && card().window != nil; }, ^{
         playerBefore = playerNow();
+        SGModRow *shufflePosition = rowTitled(@"Shuffle position");
+        SGModRow *repeatPosition = rowTitled(@"Repeat position");
+        void (^drop)(SGRLayoutItem, SGRLayoutPosition) = [card() valueForKey:@"dropPosition"];
+        HARNESS_CHECK(drop && shufflePosition.chosen && repeatPosition.chosen && rowTitled(@"Reset player layout").action);
+        HARNESS_CHECK((![[card() valueForKey:@"_layoutButton"] isHidden]));
+        drop(SGRLayoutRepeat, SGRLayoutLeading);
+        [card() layoutIfNeeded];
+        UIView *shufflePreview = [card() valueForKey:@"_shuffle"], *repeatPreview = [card() valueForKey:@"_repeat"];
+        HARNESS_CHECK(SGHidden(SGRKeyPlayerSwapOptions) && repeatPreview.center.x < shufflePreview.center.x);
+        HARNESS_CHECK([shufflePosition.value() isEqual:@"Right"] && [repeatPosition.value() isEqual:@"Left"]);
+        shufflePosition.chosen(SGRLayoutHidden);
+        HARNESS_CHECK(shufflePreview.alpha == 0 && repeatPreview.alpha == 1 && SGHidden(SGRKeyPlayerHideShuffle));
+        shufflePosition.chosen(SGRLayoutLeading);
+        [card() layoutIfNeeded];
+        HARNESS_CHECK(shufflePreview.alpha == 1 && shufflePreview.center.x < repeatPreview.center.x);
+        HARNESS_CHECK(!SGHidden(SGRKeyPlayerSwapOptions) && [playerBefore isEqual:playerNow()]);
+        for (NSString *key in @[SGRKeyPlayerHideShuffle, SGRKeyPlayerHideRepeat, SGRKeyPlayerSwapOptions])
+            [NSUserDefaults.standardUserDefaults removeObjectForKey:key];
+        SGPrefsChanged();
         SGModRow *blur = rowTitled(@"Blur behind controls");
         HARNESS_CHECK(blur.defaultOn && [blur.key isEqual:SGRKeyPlayerControlsBlur] && SGEnabled(blur.key));
         UIView *plane = SGRPlayerField().superview;
@@ -4862,6 +4991,11 @@ static void installSettingsWorkProbes(void) {
         SGSetEnabled(SGRKeyPlayerHoldNoClip, NO);
         if (hold.changed) hold.changed(NO);
         BOOL resumed = !field.motionHeld;
+        [SGPlayerState() setValue:@YES forKey:@"isBuffering"];
+        SGRHarnessReportOnly();
+        HARNESS_CHECK(demo() && !field.motionHeld);
+        [SGPlayerState() setValue:@NO forKey:@"isBuffering"];
+        SGRHarnessReportOnly();
         choose(@"Visualizer");
         [self expect:offered && held && resumed && !pathOf(hold)
                 step:@"Fluid can hold and release live; Visualizer has no still switch" detail:cardState()];
@@ -5109,6 +5243,14 @@ static void installSettingsWorkProbes(void) {
         pick(SGRPlayerBackgroundStill);
         pick(SGRPlayerBackgroundFluid);
         [self expect:bothFluid() step:@"Animated with Colors to Still to Fluid restores both Fluid fields" detail:cardState()];
+        SGRArtworkField *live = SGRPlayerField(), *preview = previewField();
+        HARNESS_CHECK(!demo() && !live.motionHeld && !preview.motionHeld);
+        [SGPlayerState() setValue:@YES forKey:@"isBuffering"];
+        SGRHarnessReportOnly();
+        HARNESS_CHECK(live.motionHeld && preview.motionHeld);
+        [SGPlayerState() setValue:@NO forKey:@"isBuffering"];
+        SGRHarnessReportOnly();
+        HARNESS_CHECK(!live.motionHeld && !preview.motionHeld && SGRPlayerField() == live && previewField() == preview);
         pick(SGRPlayerBackgroundAnimated);
     }, ^{ return [NSString stringWithFormat:@"waiting for confirmed miss: trackMiss=%d holdEnabled=%d playerFieldHeld=%d; %@",
                     SGRPlayerTrackHasNoClip(), SGRPlayerNoClipHoldEnabled(), SGRPlayerField().motionHeld, cardState()]; }]];
@@ -6032,6 +6174,12 @@ static UIView *controlSlot(UIStackView *row, CGFloat side, Class cls, NSString *
     UIView *next = controlSlot(row, 56, MockEncoreButton.class, @"SPTNowPlayingNextTrackButton");
     __block UIView *repeatEnd = controlSlot(row, 48, MockEncoreButton.class, @"Nowplaying-RepeatButton");
     UIView *nextButton = next.subviews.firstObject.subviews.firstObject;
+    _TtC28EncoreConsumerMobile_BaseKit14PlayButtonView *playView = (id)play.subviews.firstObject.subviews.firstObject;
+    UIButton *native = [UIButton buttonWithType:UIButtonTypeCustom];
+    native.frame = playView.bounds;
+    native.accessibilityLabel = @"Play or pause";
+    [playView addSubview:native];
+    UIImageView *disc = (id)box(native, UIImageView.class, native.bounds, nil);
     UIViewController *unit = [_TtC20NowPlaying_ModesImpl28PlaybackControlsElementsUnit new];
     unit.view = host;
     // A pass of the unit as Spotify gives it, the row laid out by its constraints first.
@@ -6061,6 +6209,32 @@ static UIView *controlSlot(UIStackView *row, CGFloat side, Class cls, NSString *
     NSString *seen;
 
     pass();
+    // Exercise the live button replacement as well as the placement helper.
+    // PLAYER_TEST_MODE=8 runs this same scenario with Aurora's tint.
+    SGRGlyphView *glyph = (id)firstOfClass(native, @"SGRGlyphView");
+    SGRGlyphView *back = (id)firstOfClass(previous, @"SGRGlyphView");
+    SGRGlyphView *forward = (id)firstOfClass(next, @"SGRGlyphView");
+    HARNESS_CHECK([back.symbol isEqual:@"backward.fill"] && [forward.symbol isEqual:@"forward.fill"]);
+    HARNESS_CHECK(!SGRIsGlassShape(back.superview.subviews.firstObject) && !SGRIsGlassShape(forward.superview.subviews.firstObject));
+    HARNESS_CHECK(glyph.image.isSymbolImage && !glyph.userInteractionEnabled && !disc.alpha);
+    HARNESS_CHECK([native.accessibilityLabel isEqual:@"Play or pause"] && [native hitTest:CGPointMake(8, 32) withEvent:nil] == native);
+    BOOL paused = SGPlayerState().isPaused;
+    HARNESS_CHECK([glyph.symbol isEqual:paused ? @"play.fill" : @"pause.fill"]);
+    for (UIView *layer in native.subviews) HARNESS_CHECK(!SGRIsGlassShape(layer));
+    if (SGCurrentVisualMode()) {
+        HARNESS_CHECK([glyph.tintColor isEqual:SGRModeTint()] && [back.tintColor isEqual:SGRModeTint()]);
+        CGPoint middle = CGPointMake(CGRectGetMidX(native.bounds), CGRectGetMidY(native.bounds));
+        HARNESS_CHECK(CGPointEqualToPoint(glyph.center, middle) && glyph.bounds.size.height == 56);
+        HARNESS_CHECK(CGRectContainsRect(native.bounds, glyph.frame));
+    }
+    [playView uiButtonTapped];
+    HARNESS_CHECK([glyph.symbol isEqual:paused ? @"pause.fill" : @"play.fill"]);
+    if (SGCurrentVisualMode()) HARNESS_CHECK(fabs(CGRectGetMidX(glyph.frame) - 32 - (paused ? 0 : 2)) < 0.01);
+    pass();
+    HARNESS_CHECK(firstOfClass(native, @"SGRGlyphView") == glyph && !disc.alpha);
+    for (UIView *layer in native.subviews) HARNESS_CHECK(!SGRIsGlassShape(layer));
+    [playView uiButtonTapped];
+    HARNESS_CHECK([glyph.symbol isEqual:paused ? @"play.fill" : @"pause.fill"]);
     seen = state(&right, YES);
     [self expect:right step:@"both hidden: previous and next spread" detail:seen];
 
@@ -6111,6 +6285,24 @@ static UIView *controlSlot(UIStackView *row, CGFloat side, Class cls, NSString *
     seen = state(&right, YES);
     [self expect:right step:@"portrait again: spread" detail:seen];
 
+    // Restoring the hidden controls must release the alpha hold on the
+    // same buttons, then swap their actual hit areas along with the glyphs.
+    SGSetEnabled(SGRKeyPlayerHideShuffle, NO);
+    SGSetEnabled(SGRKeyPlayerHideRepeat, NO);
+    SGSetEnabled(SGRKeyPlayerSwapOptions, YES);
+    [NSNotificationCenter.defaultCenter postNotificationName:SGRPlayerLayoutDidChange object:nil];
+    pass();
+    UIView *shuffleButton = shuffleEnd.subviews.firstObject.subviews.firstObject;
+    UIView *repeatButton = repeatEnd.subviews.firstObject.subviews.firstObject;
+    HARNESS_CHECK(shuffleButton.alpha == 1 && shuffleButton.userInteractionEnabled && !shuffleButton.accessibilityElementsHidden);
+    HARNESS_CHECK(repeatButton.alpha == 1 && repeatButton.userInteractionEnabled && !repeatButton.accessibilityElementsHidden);
+    HARNESS_CHECK(fabs(shuffleEnd.center.x + shuffleEnd.transform.tx - repeatEnd.center.x) < .01);
+    HARNESS_CHECK(fabs(repeatEnd.center.x + repeatEnd.transform.tx - shuffleEnd.center.x) < .01);
+    HARNESS_CHECK([[row hitTest:shuffleEnd.center withEvent:nil] isDescendantOfView:repeatButton]);
+    HARNESS_CHECK([[row hitTest:repeatEnd.center withEvent:nil] isDescendantOfView:shuffleButton]);
+    pass();
+    HARNESS_CHECK(CGAffineTransformIsIdentity(previous.transform) && CGAffineTransformIsIdentity(next.transform));
+
     // A podcast's row in the same holders: other controls at the ends.
     for (UIView *end in @[shuffleEnd, repeatEnd]) {
         UIView *inner = end.subviews.firstObject;
@@ -6120,6 +6312,10 @@ static UIView *controlSlot(UIStackView *row, CGFloat side, Class cls, NSString *
     pass();
     seen = state(&right, NO);
     [self expect:right step:@"a podcast's row in the same holders: Spotify's places, the ends' touches back" detail:seen];
+    HARNESS_CHECK(CGAffineTransformIsIdentity(shuffleEnd.transform) && CGAffineTransformIsIdentity(repeatEnd.transform));
+    [NSUserDefaults.standardUserDefaults removeObjectForKey:SGRKeyPlayerSwapOptions];
+    SGPrefsChanged();
+    [NSNotificationCenter.defaultCenter postNotificationName:SGRPlayerLayoutDidChange object:nil];
     [host removeFromSuperview];
 }
 

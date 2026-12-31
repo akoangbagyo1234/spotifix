@@ -4,11 +4,12 @@
 #import <objc/runtime.h>
 #import "../dispatch-clock.h"
 #import "Shared/LyricsPiP/LyricsPiPText.h"
+#import "Shared/Lyrics/KaraokeTiming.h"
 static NSUInteger selections;
-static NSInteger countedLead(NSArray *lines, NSInteger ms) { selections++; return SGKaraokeLeadLine(lines, ms); }
-#define SGKaraokeLeadLine countedLead
+static SGKaraokeLeadInterval countedLead(NSArray *lines, NSInteger ms) { selections++; return SGKaraokePublishedInterval(lines, ms); }
+#define SGKaraokePublishedInterval countedLead
 #import "Shared/LyricsPiP/LyricsPiPText.m"
-#undef SGKaraokeLeadLine
+#undef SGKaraokePublishedInterval
 static NSUInteger timebaseTimeSets, timebaseRateSets;
 static BOOL controlledPiPClock;
 static CMTime controlledPiPTime;
@@ -60,6 +61,9 @@ static void advanceBoundary(double seconds) {
 
 static BOOL paused = YES, loading;
 static double testSpeed = 1;
+static NSNumber *testBuffering; // nil simulates Spotify versions without the selector
+static BOOL beforeFirstReport;
+static NSInteger testDelay;
 static BOOL loadFailed;
 static NSString *retriedTrack;
 BOOL SGLyricsLoadFailed(NSString *track) { return loadFailed; }
@@ -79,6 +83,7 @@ static BOOL rulePresent, ruleTranslation, rulePronunciation;
 - (id)URI { return SGTestTrackURI(); }
 @end
 @implementation SPTPlayerState
+@dynamic isBuffering;
 - (SPTPlayerTrack *)track { return [SPTPlayerTrack new]; }
 - (BOOL)isPlaying { return !paused && !loading; }
 - (BOOL)isPaused { return paused; }
@@ -86,11 +91,28 @@ static BOOL rulePresent, ruleTranslation, rulePronunciation;
 - (double)duration { return 180; }
 - (double)playbackSpeed { return testSpeed; }
 @end
+@interface TestBufferingState : SPTPlayerState
+@end
+@implementation TestBufferingState
+- (BOOL)isBuffering { return testBuffering.boolValue; }
+@end
+// The first player can still answer -state after a different player takes over the same track.
+@interface TestRetainedState : SPTPlayerState
+@property (nonatomic) BOOL stalled;
+@end
+@implementation TestRetainedState
+- (BOOL)isPlaying { return YES; }
+- (BOOL)isPaused { return NO; }
+- (BOOL)isLoading { return NO; }
+- (BOOL)isBuffering { return _stalled; }
+- (double)playbackSpeed { return 1; }
+@end
 @interface TestPlayer : NSObject
 @property (nonatomic) NSUInteger pauses, resumes;
+@property (nonatomic, strong) TestRetainedState *retainedState;
 @end
 @implementation TestPlayer
-- (SPTPlayerState *)state { return [SPTPlayerState new]; }
+- (SPTPlayerState *)state { return _retainedState ?: SGPlayerState(); }
 - (id)pause:(id)options { _pauses++; paused = YES; return nil; }
 - (id)resume:(id)options { _resumes++; paused = NO; return nil; }
 @end
@@ -98,7 +120,10 @@ static TestPlayer *player;
 static NSInteger position = 1500;
 static NSString *credit = @"Spicy Lyrics · Maker · Uploader https://example.org/credit";
 NSString *SGURIString(id uri) { return [uri isKindOfClass:NSURL.class] ? [uri absoluteString] : uri; }
-SPTPlayerState *SGPlayerState(void) { return [SPTPlayerState new]; }
+SPTPlayerState *SGPlayerState(void) {
+    if (beforeFirstReport) return nil;
+    return testBuffering ? [TestBufferingState new] : [SPTPlayerState new];
+}
 void SGAddPlayerStateObserver(id observer) {}
 NSString *SGKaraokePlayingTrack(void) {
     return [SGTestTrackURI() hasPrefix:@"spotify:track:"] ? [SGTestTrackURI() substringFromIndex:14] : SGTestTrackURI();
@@ -106,7 +131,7 @@ NSString *SGKaraokePlayingTrack(void) {
 id SGKaraokePlayer(void) { return player; }
 static NSUInteger clockReads;
 NSInteger SGKaraokePositionMs(void) { clockReads++; return position; }
-NSInteger SGKaraokeDelayMs(void) { return 0; }
+NSInteger SGKaraokeDelayMs(void) { return testDelay; }
 void SGKaraokeSeek(NSInteger ms) { requestedSeek = ms; loading = YES; }
 NSArray *SGKaraokeLinesForTrack(NSString *track) { return testLines; }
 static NSUInteger lyricsRequests;
@@ -147,12 +172,15 @@ void SGLyricsOpenCreditLinks(NSArray *links, UIView *from) {}
 NSNotificationName const SGKaraokeLinesKeptNotification = @"test.lines";
 NSNotificationName const SGKaraokeLookupReadyNotification = @"test.lookupReady";
 NSNotificationName const SGLyricsOffsetsDidChangeNotification = @"test.offset";
+NSNotificationName const SGPlayerSpeedDidChangeNotification = @"test.speed";
 NSNotificationName const SGLyricsDidReloadNotification = @"test.reload";
 NSNotificationName const SGNowPlayingInfoDidChangeNotification = @"test.artwork";
 NSString *SGL(NSString *key, NSString *english) { return english; }
+NSBundle *SGResourceBundle(void) { return nil; }
 BOOL SGFlag(NSString *key, BOOL fallback) {
     id value = [NSUserDefaults.standardUserDefaults objectForKey:key]; return value ? [value boolValue] : fallback;
 }
+BOOL SGEnabled(NSString *key) { return SGFlag(key, YES); }
 void SGPresentDark(UIViewController *controller) {}
 // SGPageStyle's accent preferences are not part of the PiP transport fixture.
 NSInteger SGInt(NSString *key, NSInteger fallback) { return fallback; }
@@ -172,7 +200,8 @@ static UIAlertController *retryAlert;
             lyricsRetry = alert.actions.firstObject;
             return;
         }
-        SGTestAssert([alert.message isEqual:@"Enable lyrics in Mod Settings → Picture in Picture, then restart Spotify."],
+        SGTestAssert([alert.title isEqual:@"Picture in Picture lyrics"] &&
+            [alert.message isEqual:@"Turn on lyrics in Spotifix settings, under Picture in Picture, then restart Spotify."],
             [NSString stringWithFormat:@"disabled tap gives exact activation and restart guidance (got %@: %@)", alert.title, alert.message]);
         alerts++;
     }
@@ -273,6 +302,158 @@ static void prepareLifecycle(void) {
     // Report supported without constructing or starting a real system PiP controller.
     Method supported = class_getClassMethod(AVPictureInPictureController.class, @selector(isPictureInPictureSupported));
     method_setImplementation(supported, imp_implementationWithBlock(^BOOL(id object) { return YES; }));
+}
+
+static void reportAndDrain(TestEngine *engine) {
+    [engine playerStateDidReport:SGPlayerState()];
+    SGTestAssert(SGTestPump(^BOOL { return !engine.refreshPending; }), @"PiP playback report drained");
+}
+
+static void testClockHandoff(TestEngine *engine) {
+    controlledPiPClock = YES;
+    position = 4000;
+    testDelay = 250; // Later begins at 9000 ms, so 5250 ms of media time remain.
+    player.retainedState = [TestRetainedState new];
+    beforeFirstReport = YES;
+    [engine refresh];
+    NSTimer *initial = engine.timer;
+    SGTestAssert(initial.valid && CMTimebaseGetRate(engine.clock) == 1 && fabs(nextFire - wallSeconds - 5.25) < 1e-9,
+        @"before the first publication PiP follows the original player and the track delay");
+    beforeFirstReport = NO;
+    player.retainedState.stalled = YES;
+    testBuffering = @YES;
+    reportAndDrain(engine);
+    SGTestAssert(!initial.valid && !engine.timer && CMTimebaseGetRate(engine.clock) == 0,
+        @"the original player is buffering at handoff");
+
+    testBuffering = @NO;
+    reportAndDrain(engine);
+    NSTimer *running = engine.timer;
+    SGTestAssert(running.valid && CMTimebaseGetRate(engine.clock) == 1 && fabs(nextFire - wallSeconds - 5.25) < 1e-9,
+        @"a same-track report from the running player restores the deadline while the first player still buffers");
+    NSUInteger arms = boundaryArms, sets = timebaseTimeSets;
+    reportAndDrain(engine);
+    SGTestAssert(engine.timer == running && boundaryArms == arms && timebaseTimeSets == sets,
+        @"an unchanged report after handoff leaves the running clock alone");
+    testSpeed = 2;
+    reportAndDrain(engine);
+    SGTestAssert(!running.valid && engine.timer.valid && CMTimebaseGetRate(engine.clock) == 2 &&
+        fabs(nextFire - wallSeconds - 2.625) < 1e-9, @"a faster report retargets the delayed cue");
+    testSpeed = .5;
+    reportAndDrain(engine);
+    SGTestAssert(engine.timer.valid && CMTimebaseGetRate(engine.clock) == .5 && boundaryArms == arms + 2 &&
+        fabs(nextFire - wallSeconds - 10.5) < 1e-9, @"a slower report retargets the same cue once");
+    player.retainedState.stalled = NO;
+    testBuffering = @YES;
+    reportAndDrain(engine);
+    SGTestAssert(!engine.timer && CMTimebaseGetRate(engine.clock) == 0 &&
+        ![engine pictureInPictureControllerIsPlaybackPaused:engine.pip],
+        @"only the new player's buffer holds the clock, even after the original resumes");
+    testBuffering = nil;
+    paused = YES;
+    reportAndDrain(engine);
+    SGTestAssert(!engine.timer && [engine pictureInPictureControllerIsPlaybackPaused:engine.pip],
+        @"a pause from the new player wins over the still-playing original");
+    paused = NO;
+    player.retainedState = nil;
+    testSpeed = 1;
+    testDelay = 0;
+    controlledPiPClock = NO;
+}
+
+static void testStalledClock(TestEngine *engine) {
+    controlledPiPClock = YES;
+    position = 8999; // one millisecond before Later
+    [engine refresh];
+    NSTimer *previous = engine.timer;
+    SGTestAssert(previous.valid && ![SGPlayerState() respondsToSelector:@selector(isBuffering)] &&
+        fabs(nextFire - wallSeconds - .001) < 1e-9, @"a running player without isBuffering arms the next cue");
+    testSpeed = 0;
+    reportAndDrain(engine);
+    SGTestAssert(CMTimebaseGetRate(engine.clock) == 0 && !previous.valid && !engine.timer &&
+        ![engine pictureInPictureControllerIsPlaybackPaused:engine.pip] && [engine.shown[0] isEqual:@"Original"],
+        @"zero playback speed freezes PiP at the current lyric while Pause stays available");
+
+    NSUInteger fires = boundaryFires, arms = boundaryArms, sets = timebaseTimeSets, rates = timebaseRateSets, reads = selections;
+    for (NSNumber *speed in @[@0, @-1, @(NAN), @(INFINITY), @(-INFINITY)]) {
+        testSpeed = speed.doubleValue;
+        advanceBoundary(1);
+        reportAndDrain(engine);
+    }
+    SGTestAssert(boundaryFires == fires && boundaryArms == arms && timebaseTimeSets == sets &&
+        timebaseRateSets == rates && selections == reads && !engine.timer,
+        @"unchanged stalls and invalid rates leave the timebase, lyric and timer untouched");
+    position = 9000;
+    reportAndDrain(engine);
+    SGTestAssert([engine.shown[0] isEqual:@"Later"] && CMTimebaseGetRate(engine.clock) == 0 && !engine.timer,
+        @"a new position at an invalid rate still selects the correct lyric");
+    position = 8999;
+    reportAndDrain(engine);
+    SGTestAssert([engine.shown[0] isEqual:@"Original"] && !engine.timer, @"a stopped clock can scrub back across a cue");
+    testSpeed = 1;
+    reportAndDrain(engine);
+    SGTestAssert(CMTimebaseGetRate(engine.clock) == 1 && engine.timer.valid && boundaryArms == arms + 1 &&
+        fabs(nextFire - wallSeconds - .001) < 1e-9, @"a playback report alone restores the remaining millisecond");
+
+    testBuffering = @YES;
+    reportAndDrain(engine);
+    SGTestAssert(CMTimebaseGetRate(engine.clock) == 0 && !engine.timer &&
+        ![engine pictureInPictureControllerIsPlaybackPaused:engine.pip], @"buffering stops a positive-rate clock");
+    paused = YES;
+    reportAndDrain(engine);
+    SGTestAssert([engine pictureInPictureControllerIsPlaybackPaused:engine.pip], @"a real pause during buffering reaches PiP");
+    paused = NO;
+    reportAndDrain(engine);
+    SGTestAssert(![engine pictureInPictureControllerIsPlaybackPaused:engine.pip] && !engine.timer,
+        @"resuming during buffering updates the control while the clock waits");
+    testBuffering = @NO;
+    reportAndDrain(engine);
+    SGTestAssert(CMTimebaseGetRate(engine.clock) == 1 && engine.timer.valid && boundaryArms == arms + 2,
+        @"clearing only the buffering flag resumes the PiP clock and deadline");
+
+    player.retainedState = [TestRetainedState new]; // The old 1x player must not set the seek or acknowledgement rate.
+    testSpeed = 2;
+    reportAndDrain(engine);
+    __block NSUInteger completions = 0;
+    __block double acknowledgedRate = -1;
+    CMTimebaseRef clock = engine.clock;
+    void (^acknowledge)(void) = ^{
+        completions++;
+        acknowledgedRate = CMTimebaseGetRate(clock);
+    };
+    [engine pictureInPictureController:engine.pip skipByInterval:CMTimeMake(-2, 1) completionHandler:acknowledge];
+    advanceBoundary(.001);
+    SGTestAssert(boundaryFires == fires && !engine.timer, @"a skip immediately retires the old cue's timer");
+    testSpeed = 0;
+    reportAndDrain(engine);
+    SGTestAssert(!completions && CMTimebaseGetRate(clock) == 2 && !engine.timer,
+        @"a loading seek retains the preceding 2x clock without a lyric timer");
+    [engine pictureInPictureController:engine.pip skipByInterval:CMTimeMake(-3, 1) completionHandler:acknowledge];
+    reportAndDrain(engine);
+    SGTestAssert(completions == 1 && requestedSeek == 3999 && CMTimebaseGetRate(clock) == 2 && !engine.timer,
+        @"a replacement skip keeps the pre-seek rate across transient loading reports");
+    position = requestedSeek;
+    loading = NO;
+    reportAndDrain(engine);
+    SGTestAssert(completions == 2 && acknowledgedRate == 0 && !engine.timer &&
+        ![engine pictureInPictureControllerIsPlaybackPaused:engine.pip] && !player.pauses && !player.resumes,
+        @"a seek landing in a stall acknowledges the stopped clock without touching playback");
+    testSpeed = .5;
+    reportAndDrain(engine);
+    SGTestAssert(completions == 2 && CMTimebaseGetRate(clock) == .5 && engine.timer.valid &&
+        fabs(nextFire - wallSeconds - 10.002) < 1e-9, @"the first running report after landing scales the next cue to 0.5x");
+    HarnessStartClock();
+    [engine pictureInPictureController:engine.pip skipByInterval:CMTimeMake(2, 1) completionHandler:acknowledge];
+    loading = NO;
+    testBuffering = @YES;
+    HarnessAdvanceClock(2 * NSEC_PER_SEC);
+    HarnessStopClock();
+    SGTestAssert(completions == 3 && acknowledgedRate == 0 && !engine.timer,
+        @"a timeout during buffering reports the current rate to AVKit before the next refresh");
+    player.retainedState = nil;
+    testSpeed = 1;
+    testBuffering = nil;
+    controlledPiPClock = NO;
 }
 
 void SGTestLifecycle(void) {
@@ -444,7 +625,7 @@ void SGTestLifecycle(void) {
                  @"small backward seek updates PiP timebase and deadline");
     tbSets = timebaseTimeSets; arms = boundaryArms;
     testSpeed = 2;
-    [engine playerStateDidReport:SGPlayerState()];
+    [NSNotificationCenter.defaultCenter postNotificationName:SGPlayerSpeedDidChangeNotification object:nil];
     SGTestAssert(SGTestPump(^BOOL { return timebaseTimeSets == tbSets + 1 && boundaryArms == arms + 1 && CMTimebaseGetRate(engine.clock) == 2; }),
                  @"rate change updates PiP timebase rate and deadline");
     testSpeed = 1;
@@ -516,6 +697,8 @@ void SGTestLifecycle(void) {
     advanceBoundary(5);
     SGTestAssert(boundaryFires == 2 && SGTestPump(^BOOL { return [engine.shown[0] isEqual:@"Later"]; }),
         @"playing seek landing arms the next lyric without a further report");
+    testClockHandoff(engine);
+    testStalledClock(engine);
     method_setImplementation(timerFactory,makeTimer);
     boundaryTimer = nil;
     paused = YES; position = 1500; testLines = @[line];
@@ -584,6 +767,9 @@ void SGTestLifecycle(void) {
 
     // B1: transient lookup failure leaves PiP with no boundary timer and unchanged reports stay quiet,
     // while SGKaraokeLookupReadyNotification for the current track re-requests lyrics and recovers.
+    // The fake player stays at 1500 ms. Keep its PiP clock there too so a slow
+    // render cannot turn the unchanged report into an apparent seek.
+    controlledPiPClock = YES;
     paused = NO; loading = NO; position = 1500;
     SGTestSetTrack(@"spotify:track:pip-b1", nil);
     testLines = nil;
@@ -592,14 +778,14 @@ void SGTestLifecycle(void) {
     SGTestAssert(SGTestPump(^BOOL { return [engine.shown[0] isEqual:@"Couldn't load lyrics · Retry"]; }),
         @"B1: transient failure displays retry state without lyrics");
     NSUInteger reqBefore = lyricsRequests, tbBefore = timebaseTimeSets;
-    [engine playerStateDidReport:SGPlayerState()];
-    SGTestAssert(SGTestPump(^BOOL { return YES; }) && lyricsRequests == reqBefore && timebaseTimeSets == tbBefore,
+    reportAndDrain(engine);
+    SGTestAssert(lyricsRequests == reqBefore && timebaseTimeSets == tbBefore,
         @"B1: unchanged report after lookup failure does not re-request or reset timebase");
     [NSNotificationCenter.defaultCenter postNotificationName:SGKaraokeLookupReadyNotification object:@"other-track"];
     {
         __block BOOL drained = NO;
         dispatch_async(dispatch_get_main_queue(), ^{ drained = YES; });
-        SGTestAssert(SGTestPump(^BOOL { return drained; }) && lyricsRequests == reqBefore,
+        SGTestAssert(SGTestPump(^BOOL { return drained && !engine.refreshPending; }) && lyricsRequests == reqBefore,
             @"B1: lookup-ready notification for another track does not re-request current track");
     }
     [NSNotificationCenter.defaultCenter postNotificationName:SGKaraokeLookupReadyNotification object:@"pip-b1"];
@@ -613,6 +799,7 @@ void SGTestLifecycle(void) {
     [NSNotificationCenter.defaultCenter postNotificationName:SGKaraokeLinesKeptNotification object:@"pip-b1"];
     SGTestAssert(SGTestPump(^BOOL { return [engine.shown[0] isEqual:@"Recovered PiP line"]; }),
         @"B1: PiP renders recovered lyrics after lookup-ready retry completes");
+    controlledPiPClock = NO;
     testLines = nil;
     SGTestSetTrack(@"spotify:track:A", nil);
     [engine refresh];

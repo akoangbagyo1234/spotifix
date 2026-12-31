@@ -1,4 +1,4 @@
-// Player redesign: previous, play and next as bare glyphs, the way the Music app draws them, shuffle and
+// Player redesign: standalone Music symbols in every visual mode. Shuffle and
 // repeat left out on request, and the timestamps under the slider in digits of one width, so they stop
 // twitching every second, their changed characters rolling into place unless Rolling time digits is off
 // (SGRRefinements.h).
@@ -24,7 +24,6 @@
 #import "Redesigned/Kit/SGRKit.h"
 #import "PlayerTheme.h"
 #import "Redesigned/Kit/SGRModeFinish.h"
-#import "Redesigned/Kit/SGRModeRail.h"
 #import "Redesigned/Kit/SGRPress.h"
 #import "Redesigned/Kit/SGRRefinements.h"
 #import "Shared/Haptics/Haptics.h"
@@ -35,6 +34,7 @@
 #import "Shared/SGMediaClock.h"
 #import "Shared/SponsorBlock/SponsorBlock.h"
 #import "Player.h"
+#import "PlayerLayout.h"
 #import "Redesigned/Player/PlayerTransport.h"
 #import "PlayerMix.h"
 #import "Shared/AutoMix/AutoMixPreview.h"
@@ -88,7 +88,7 @@ SGRGlyphView *SGRPlayerGlyphFor(UIView *owner, const void *key, NSString *symbol
 // Centered by the autoresizing mask as well as here: the unit lays out before the buttons in its row
 // have a size, so a center set then is the middle of nothing, (0, 0), and no later pass of the unit's
 // comes to move it (trees/continuous/1.txt, 2026-09-17: glyphs at {-23.7, -14.7} in 56pt buttons).
-static void placeGlyph(UIView *view, UIView *host, CGFloat dy, BOOL play) {
+void SGRPlayerPlaceGlyph(UIView *view, UIView *host, CGFloat dy) {
     if (view.superview != host) {
         view.autoresizingMask = UIViewAutoresizingFlexibleLeftMargin | UIViewAutoresizingFlexibleRightMargin
                               | UIViewAutoresizingFlexibleTopMargin | UIViewAutoresizingFlexibleBottomMargin;
@@ -97,14 +97,9 @@ static void placeGlyph(UIView *view, UIView *host, CGFloat dy, BOOL play) {
         [host bringSubviewToFront:view];
     }
     view.center = CGPointMake(CGRectGetMidX(host.bounds), CGRectGetMidY(host.bounds) + dy);
-    if (SGRThemeStyle) {
-        SGVisualMode mode = SGCurrentVisualMode();
-        SGRThemeStyle(view, play && mode ? SGRModePlayInk(mode) : SGRThemeForPage(@"player").primary, nil);
-    }
-}
-
-void SGRPlayerPlaceGlyph(UIView *view, UIView *host, CGFloat dy) {
-    placeGlyph(view, host, dy, NO);
+    UIColor *ink = SGCurrentVisualMode() ? SGRModeTint() : nil;
+    if (SGRThemeStyle) SGRThemeStyle(view, ink ?: SGRThemeForPage(@"player").primary, nil);
+    else if (ink && ![view.tintColor isEqual:ink]) view.tintColor = ink;
 }
 
 // The shared glyph helper deliberately keeps its first configuration. Only these transport symbols change
@@ -141,23 +136,41 @@ static void skipGlyph(UIView *host, NSString *identifier, const void *findKey, N
         if (view != glyph && [view isKindOfClass:icon]) SGRVanish(view);
     });
     SGRPlayerPlaceGlyph(glyph, content, 0);
-    SGRModeControl(content, SGRModeSkip, 48);
     // The touches are the button's; the platter goes in with the glyph, under it.
     SGRPressGlyph(button, glyph, content, 2 * points, SGRPressScale | nudge);
 }
 
 #pragma mark - shuffle and repeat
 
-// Each switched on under Hide on the player (SGRKeyPlayerHideShuffle, SGRKeyPlayerHideRepeat), read at launch. By
-// alpha in their slots: the row is Spotify's stack of five, and setting `hidden` in an Encore stack crashes. Kept by
-// SGRSuppress, since Spotify's state render sets a button's alpha back to 1 when shuffle or repeat changes.
-static BOOL sg_hideShuffle, sg_hideRepeat;
+// Keep the native stack intact. Its buttons may repaint themselves between
+// layout passes, so temporarily hold their alpha until shown again.
+static BOOL sg_hideShuffle, sg_hideRepeat, sg_swapOptions;
+static char optionVisibilityKey;
 // The ordinary player's controls, apart from sg_controlsHost, which the DJ's set too.
 static __weak UIView *sg_buttonsHost;
 static BOOL isHiddenButton(UIView *view) {
     NSString *identifier = view.accessibilityIdentifier;
     return (sg_hideShuffle && [identifier isEqualToString:SGRPlayerShuffleID])
         || (sg_hideRepeat && [identifier isEqualToString:SGRPlayerRepeatID]);
+}
+
+static void optionVisibility(UIView *button, BOOL hide) {
+    if (!button) return;
+    NSArray<NSNumber *> *saved = objc_getAssociatedObject(button, &optionVisibilityKey);
+    if (hide) {
+        if (!saved) {
+            saved = @[@(button.alpha), @(button.userInteractionEnabled), @(button.accessibilityElementsHidden)];
+            objc_setAssociatedObject(button, &optionVisibilityKey, saved, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
+            SGRHideDropdownPeer(button, YES);
+        }
+        SGRVanish(button);
+    } else if (saved) {
+        SGRHideDropdownPeer(button, NO);
+        button.alpha = saved[0].doubleValue;
+        button.userInteractionEnabled = saved[1].boolValue;
+        button.accessibilityElementsHidden = saved[2].boolValue;
+        objc_setAssociatedObject(button, &optionVisibilityKey, nil, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
+    }
 }
 
 // Spotify also swaps in a new button a moment after the controls lay out (seen for repeat on 9.1.90: the instance
@@ -175,7 +188,7 @@ static BOOL isHiddenButton(UIView *view) {
     UIView *view = (UIView *)self;
     UIView *host = sg_buttonsHost;
     if (!view.window || !SGRPlayerIsOption(view) || !host || ![view isDescendantOfView:host]) return;
-    if (isHiddenButton(view)) SGRSuppress(view);
+    optionVisibility(view, isHiddenButton(view));
     [host setNeedsLayout];
 }
 %end
@@ -207,7 +220,7 @@ static BOOL emptyEnd(UIView *end, UIView *hiddenButton) {
 // Each is looked for only in its own end of the row, so a row without it (a podcast's) costs a walk of one
 // element, not the unit; one switched off is hidden. YES when both ends of the row are empty (emptyEnd): both
 // switched off, or Spotify built the row without them (a Free account's).
-static BOOL shuffleAndRepeatGone(UIView *host, UIStackView *row) {
+static BOOL shuffleAndRepeatGone(UIView *host, UIStackView *row, BOOL *swap) {
     sg_buttonsHost = host;
     NSArray<UIView *> *arranged = row.arrangedSubviews;
     UIView *first = arranged.firstObject, *last = arranged.lastObject;
@@ -219,10 +232,11 @@ static BOOL shuffleAndRepeatGone(UIView *host, UIStackView *row) {
         SGRThemePlayerOption(repeat, options);
     }
     watchArrivals(shuffle ?: repeat);
+    optionVisibility(shuffle, sg_hideShuffle);
+    optionVisibility(repeat, sg_hideRepeat);
+    *swap = sg_swapOptions && arranged.count == 5 && shuffle && repeat && !(sg_hideShuffle && sg_hideRepeat);
     if (!sg_hideShuffle) shuffle = nil;
     if (!sg_hideRepeat) repeat = nil;
-    if (shuffle) SGRSuppress(shuffle);
-    if (repeat) SGRSuppress(repeat);
     return first != last && emptyEnd(first, shuffle) && emptyEnd(last, repeat);
 }
 
@@ -291,7 +305,12 @@ static void quietEnds(UIStackView *row, BOOL quiet) {
     }
 }
 
-static void spreadSkips(UIView *host, UIStackView *row, BOOL endsEmpty) {
+static BOOL ownsSlotTransform(UIView *slot) {
+    NSValue *mine = objc_getAssociatedObject(slot, &kSpreadShiftKey);
+    return CGAffineTransformEqualToTransform(slot.transform, mine ? mine.CGAffineTransformValue : CGAffineTransformIdentity);
+}
+
+static void spreadSkips(UIView *host, UIStackView *row, BOOL endsEmpty, BOOL swap) {
     UIView *play = slotOf(row, SGRFindByIdentifier(host, SGRPlayerPlayID, &kPlayKey));
     UIView *previous = slotOf(row, SGRFindByIdentifier(host, SGRPlayerPreviousID, &kPreviousKey));
     UIView *next = slotOf(row, SGRFindByIdentifier(host, SGRPlayerNextID, &kNextKey));
@@ -315,10 +334,18 @@ static void spreadSkips(UIView *host, UIStackView *row, BOOL endsEmpty) {
         previousShift = outward(previous);
         nextShift = outward(next);
     }
-    // A slot shifted before that is no longer previous or next (the row was rebuilt) goes back first.
+    // A replacement row can contain podcast actions at either end. Move
+    // only a confirmed pair of song controls, and restore both as a unit.
+    UIView *a = row.arrangedSubviews.firstObject, *b = row.arrangedSubviews.lastObject;
+    swap = swap && portrait && !spread && ownsSlotTransform(a) && ownsSlotTransform(b);
     NSHashTable<UIView *> *shifted = objc_getAssociatedObject(row, &kSpreadSlotsKey);
     for (UIView *slot in shifted.allObjects) {
-        if (slot != previous && slot != next) shiftSlot(row, slot, 0);
+        if (slot != previous && slot != next && !(swap && (slot == a || slot == b))) shiftSlot(row, slot, 0);
+    }
+    if (swap) {
+        CGFloat shift = b.center.x - a.center.x;
+        shiftSlot(row, a, shift);
+        shiftSlot(row, b, -shift);
     }
     if (previous) shiftSlot(row, previous, previousShift);
     if (next) shiftSlot(row, next, nextShift);
@@ -338,6 +365,33 @@ static BOOL spinnerShowing(UIButton *button) {
     return NO;
 }
 
+// The glass and the glyph belong to the existing UIButton. Its hit area,
+// spinner, press animation and playback action remain Spotify's.
+static CGFloat playDiameter(UIView *button) {
+    CGSize size = button.bounds.size;
+    CGFloat side = MIN(size.width, size.height);
+    return side > 0 ? MIN(64, side) : 64;
+}
+
+static void alignPlayGlyph(SGRGlyphView *glyph) {
+    if (!SGCurrentVisualMode()) return;
+    CGFloat diameter = playDiameter(glyph.superview);
+    // Both symbols use the same box. Keep its anchor on the button centre
+    // so the press platter stays concentric while only the triangle moves.
+    CGFloat side = ceil(diameter * 0.875);
+    CGRect bounds = CGRectMake(0, 0, side, side);
+    if (!CGRectEqualToRect(glyph.bounds, bounds)) glyph.bounds = bounds;
+    BOOL paused = [glyph.symbol isEqualToString:SGRTransportPlaySymbol(YES)];
+    CGFloat dx = SGRTransportPlayOffset(paused, diameter);
+    CGPoint anchor = CGPointMake(0.5 - dx / side, 0.5);
+    if (!CGPointEqualToPoint(glyph.layer.anchorPoint, anchor)) glyph.layer.anchorPoint = anchor;
+}
+
+static void showPlayState(SGRGlyphView *glyph, BOOL paused, BOOL animated) {
+    [glyph setSymbol:SGRTransportPlaySymbol(paused) animated:animated];
+    alignPlayGlyph(glyph);
+}
+
 static void refreshPlayGlyph(BOOL animated) {
     if (!controlsActive()) return;
     SGRGlyphView *glyph = sg_playGlyph;
@@ -347,7 +401,7 @@ static void refreshPlayGlyph(BOOL animated) {
     glyph.alpha = !held && spinnerShowing(sg_playButton) ? 0 : 1;
     if (held) {
         sg_tappedUntil = 0;
-        [glyph setSymbol:SGRTransportPlaySymbol(YES) animated:animated];
+        showPlayState(glyph, YES, animated);
         return;
     }
     CFTimeInterval now = CACurrentMediaTime();
@@ -355,7 +409,7 @@ static void refreshPlayGlyph(BOOL animated) {
         if (state.isPaused != sg_tappedPaused) return;
         sg_tappedUntil = 0;
     }
-    [glyph setSymbol:SGRTransportPlaySymbol(state.isPaused) animated:animated];
+    showPlayState(glyph, state.isPaused, animated);
 }
 
 // The player's state reaches the glyph a beat after the tap (the request goes through the player core
@@ -366,7 +420,7 @@ static void playTapped(void) {
     if (!glyph || glyph.alpha == 0 || SGKeepPausedHolding()) return;
     sg_tappedPaused = ![glyph.symbol isEqualToString:SGRTransportPlaySymbol(YES)];
     sg_tappedUntil = CACurrentMediaTime() + kTapTrust;
-    [glyph setSymbol:SGRTransportPlaySymbol(sg_tappedPaused) animated:YES];
+    showPlayState(glyph, sg_tappedPaused, YES);
     dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(kTapTrust * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{ refreshPlayGlyph(YES); });
 }
 
@@ -404,12 +458,14 @@ void SGRPlayerPlayGlyphIn(UIView *host) {
     }
 
     // Inside the button, over the disc it replaces, so it follows the button's own press.
+    CGFloat diameter = SGCurrentVisualMode() ? playDiameter(button) : 0;
+    // A mode tints the symbol only. The native button still owns its full hit area.
     CGFloat points = playPointSize(host);
-    if (SGCurrentVisualMode()) points = round(points * 0.68);
+    if (diameter) points = MIN(points, SGRTransportPlayPoints(diameter));
     SGRGlyphView *glyph = transportGlyph(play, SGRTransportPlaySymbol(SGKeepPausedHolding() || state.isPaused), points);
-    placeGlyph(glyph, button, 0, YES);
-    SGRModeControl(button, SGRModePlay, 64);
-    SGRPressGlyph(play, glyph, button, SGCurrentVisualMode() ? 64 : round(1.6 * points), SGRPressScale);
+    SGRPlayerPlaceGlyph(glyph, button, 0);
+    alignPlayGlyph(glyph); // Also while waiting for a tap's confirming state.
+    SGRPressGlyph(play, glyph, button, diameter ?: round(1.6 * points), SGRPressScale);
     sg_playView = play;
     sg_playButton = button;
     sg_playGlyph = glyph;
@@ -430,8 +486,9 @@ void SGRPlayerPlayGlyphIn(UIView *host) {
     skipGlyph(host, SGRPlayerPreviousID, &kPreviousKey, SGRTransportSkipSymbol(NO), SGRPressNudgeBack);
     skipGlyph(host, SGRPlayerNextID, &kNextKey, SGRTransportSkipSymbol(YES), SGRPressNudgeForward);
     SGRPlayerPlayGlyphIn(host);
-    BOOL endsEmpty = shuffleAndRepeatGone(host, row);
-    if (row) spreadSkips(host, row, endsEmpty);
+    BOOL swap = NO;
+    BOOL endsEmpty = shuffleAndRepeatGone(host, row, &swap);
+    if (row) spreadSkips(host, row, endsEmpty, swap);
     SGRPlayerFitSpeedLabel(host);
 }
 %end
@@ -446,7 +503,7 @@ static void updateSeek(SPTPlayerState *state);
 - (void)playerStateDidReport:(SPTPlayerState *)state {
     updateSeek(state);
     if (!controlsActive()) return;
-    SGRProgressPlaybackChanged(state.duration, state.playbackSpeed);
+    SGRProgressPlaybackChanged(state);
 }
 
 - (void)playerStateDidChange:(SPTPlayerState *)state {
@@ -798,6 +855,7 @@ static CGAffineTransform timesDrop(UIView *host) {
 static const CGFloat kBarFillAlpha = 0.6, kBarTrackAlpha = 0.2, kBarFillContrastAlpha = 0.85, kBarTrackContrastAlpha = 0.35;
 
 UIColor *SGRPlayerBarFill(BOOL lit) {
+    if (SGCurrentVisualMode()) return lit ? SGRModeAccent() : SGRModeTint();
     if (SGRThemeEnabled()) return lit ? SGRThemeForPage(@"player").accent : SGRThemeForPage(@"player").primary;
     return [UIColor colorWithWhite:1 alpha:lit ? 1 : SGRIncreaseContrast() ? kBarFillContrastAlpha : kBarFillAlpha];
 }
@@ -818,7 +876,7 @@ UIColor *SGRPlayerBarTrack(void) {
 static const CGFloat kBarFillAdd = 0.44, kVolumeFillAdd = 0.55, kBarTrackAdd = 0.175;
 
 UIColor *SGRPlayerBarFillOver(UIView *view, BOOL lit, BOOL volume) {
-    if (lit || SGRThemeEnabled()) return SGRPlayerBarFill(lit);
+    if (lit || SGCurrentVisualMode() || SGRThemeEnabled()) return SGRPlayerBarFill(lit);
     if (SGRFocus() && !volume) return SGRPlayerBarFill(YES);
     CGFloat floorAlpha = CGColorGetAlpha(SGRPlayerBarFill(NO).CGColor);
     return SGRInkPlainColor(view, floorAlpha, volume ? kVolumeFillAdd : kBarFillAdd);
@@ -1210,24 +1268,11 @@ static SGRRailSplit restingShare(UISlider *slider, SGRBarRail *rail) {
     return split;
 }
 
-// The same two layers and pixel-coalesced split still drive progress, including
-// RTL. Rebuild the silhouette only after a resize. Dragging uses the usual rail.
-static void shapeRestingRail(SGRBarRail *rail, CGSize size) {
-    if (size.width < 4 || size.height < 1) return;
-    if (rail.layer.mask && CGSizeEqualToSize(rail.layer.mask.bounds.size, size)) return;
-    rail.layer.mask = SGRModeRailMask(SGCurrentVisualMode(), size);
-}
-
 static void placeRestingRail(UISlider *slider, SGRBarRail *rail) {
     if (rail.modelOffset && !tailAppActive(rail)) return;
     if (rail.modelOffset) retireTailAfterSeek(slider, rail);
     if (rail.modelUpdate == SGRApplyingModel) return;
     CGRect track = [slider trackRectForBounds:slider.bounds];
-    CGFloat height = SGRModeRailHeight(SGCurrentVisualMode());
-    if (height && track.size.width >= 4 && track.size.height > 0) {
-        track.origin.y = CGRectGetMidY(track) - height/2;
-        track.size.height = height;
-    }
     SGRRailSplit split = restingShare(slider, rail);
     CGFloat share = split.share, scale = slider.window.screen.scale;
     BOOL rtl = reversedRail(slider);
@@ -1245,10 +1290,8 @@ static void placeRestingRail(UISlider *slider, SGRBarRail *rail) {
     [CATransaction begin];
     [CATransaction setDisableActions:YES];
     rail.frame = track;
-    rail.layer.cornerRadius = height ? 0 : track.size.height / 2;
-    if (height) shapeRestingRail(rail, track.size);
+    rail.layer.cornerRadius = track.size.height / 2;
     [rail split:share reversed:rtl size:track.size];
-    if (SGCurrentVisualMode() == SGModeTokyoStereo) SGRTokyoStereoPlaceCue(rail.fill, rtl);
     [CATransaction commit];
 }
 
@@ -1472,8 +1515,7 @@ static void colorBar(UISlider *slider) {
     if (!rail) return;
     [CATransaction begin];
     [CATransaction setDisableActions:YES];
-    SGVisualMode mode = SGCurrentVisualMode();
-    UIColor *ink = SGRPlayerBarFillOver(slider, mode != SGModeNormal && mode != SGModeBubbles, NO);
+    UIColor *ink = SGRPlayerBarFillOver(slider, NO, NO);
     rail.fill.backgroundColor = ink.CGColor;
     rail.remaining.backgroundColor = SGRPlayerBarTrackOver(slider).CGColor;
     if (sg_mixProgress && !rail.hidden && mountedRail(slider, rail))
@@ -2040,6 +2082,14 @@ static Class sg_episodeSlider, sg_episodeAudio;
     %init;
     sg_hideShuffle = SGHidden(SGRKeyPlayerHideShuffle);
     sg_hideRepeat = SGHidden(SGRKeyPlayerHideRepeat);
+    sg_swapOptions = SGHidden(SGRKeyPlayerSwapOptions);
+    for (NSString *name in @[SGRPlayerLayoutDidChange, SGVisualModeDidChange])
+        [NSNotificationCenter.defaultCenter addObserverForName:name object:nil queue:nil usingBlock:^(NSNotification *note) {
+            sg_hideShuffle = SGHidden(SGRKeyPlayerHideShuffle);
+            sg_hideRepeat = SGHidden(SGRKeyPlayerHideRepeat);
+            sg_swapOptions = SGHidden(SGRKeyPlayerSwapOptions);
+            [sg_buttonsHost setNeedsLayout];
+        }];
     sg_rollingDigits = SGEnabled(SGRKeyPlayerRollingDigits);
     Class djDuration = SGRDJClass(@"DJMDurationElementsUnit");
     if (djDuration) { %init(SGRDJControlsDurationHooks, SGRDJControlsDurationUnit = djDuration); }

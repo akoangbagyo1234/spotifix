@@ -7,7 +7,8 @@
 
 static NSInteger links, readers, drawableRequests;
 static BOOL covered, playerVisible, failEncoding, reducedMotion, reducedTransparency;
-extern BOOL harnessPlaying;
+extern BOOL harnessPlaying, harnessBuffering, harnessLoading;
+extern double harnessRate;
 BOOL SGRedesignedUI(void) { return YES; }
 void SGRNeedSpectrumReader(BOOL need) { readers += need ? 1 : -1; }
 CGRect SGRShaderCover(UIView *host) { return CGRectNull; }
@@ -33,11 +34,12 @@ static __weak FrameClock *lastClock;
 - (void)invalidate { links--; }
 @end
 
-// Render into a readable Metal texture without a WindowServer drawable. Only presentation
+// Render offscreen without a WindowServer drawable. Only presentation
 // and the command-buffer result are controlled by the fixture.
 static NSError *injected;
-static dispatch_block_t deliverFailure;
-static NSUInteger submissions;
+static dispatch_block_t deliverFailure, deliverSuccess;
+static BOOL holdSuccess, denyPermit;
+static NSUInteger submissions, mainPosts;
 static SGPortLineRecord renderedLine;
 @interface OffscreenCommand : NSObject
 @property id<MTLCommandBuffer> buffer;
@@ -53,6 +55,11 @@ static SGPortLineRecord renderedLine;
     [_buffer commit];
     [_buffer waitUntilCompleted];
     HARNESS_CHECK(_buffer.status == MTLCommandBufferStatusCompleted);
+    if (holdSuccess) {
+        holdSuccess = NO;
+        deliverSuccess = ^{ self.reply(self.buffer); };
+        return;
+    }
     if (!injected) { _reply(_buffer); return; }
     self.error = injected;
     injected = nil;
@@ -64,6 +71,10 @@ static __weak SGPortRenderer *drawnRenderer;
 @interface OffscreenRenderer : SGPortRenderer
 @end
 @implementation OffscreenRenderer
+- (BOOL)beginFrame {
+    if (denyPermit) { denyPermit = NO; return NO; }
+    return [super beginFrame];
+}
 - (instancetype)initWithShader:(SGPortShader *)shader job:(NSProgress *)job {
     if (!(self = [super initWithShader:shader job:job])) return nil;
     // Enqueue ahead of the engine's delivery on the same main queue.
@@ -100,6 +111,11 @@ static __weak SGPortRenderer *drawnRenderer;
 @property BOOL render;
 @property id<MTLTexture> texture;
 @end
+static void dispatchForFixture(dispatch_queue_t queue, dispatch_block_t block) {
+    if (queue == dispatch_get_main_queue() && NSThread.isMainThread) mainPosts++;
+    dispatch_async(queue, block);
+}
+#define dispatch_async dispatchForFixture
 #define CAMetalLayer TestLayer
 #define NSProcessInfo Power
 #define UIAccessibilityIsReduceMotionEnabled() reducedMotion
@@ -113,6 +129,7 @@ static __weak SGPortRenderer *drawnRenderer;
 #undef UIAccessibilityIsReduceTransparencyEnabled
 #undef NSProcessInfo
 #undef CAMetalLayer
+#undef dispatch_async
 
 @interface Screen : NSObject
 @property CGRect bounds;
@@ -126,6 +143,30 @@ static __weak SGPortRenderer *drawnRenderer;
 - (NSInteger)maximumFramesPerSecond { return 120; }
 - (CGFloat)scale { return 2; }
 @end
+// OffscreenCommand waits for rendering to finish. Copy just the tested region
+// into shared linear memory, since a rendered texture can live in GPU memory
+// on Intel Macs. Keep the same pixel assertions on both host architectures.
+static void readTestPixels(id<MTLTexture> texture, void *output, NSUInteger rowBytes, NSUInteger width, NSUInteger height) {
+    HARNESS_CHECK(width && height && width <= texture.width && height <= texture.height);
+    HARNESS_CHECK(rowBytes == width * (texture.pixelFormat == MTLPixelFormatRGBA16Float ? 8 : 4));
+    NSUInteger stride = (rowBytes + 255) & ~255UL;
+    id<MTLBuffer> pixels = [texture.device newBufferWithLength:stride * height options:MTLResourceStorageModeShared];
+    id<MTLCommandQueue> queue = [texture.device newCommandQueue];
+    id<MTLCommandBuffer> command = [queue commandBuffer];
+    id<MTLBlitCommandEncoder> copy = [command blitCommandEncoder];
+    HARNESS_CHECK(pixels && copy);
+    [copy copyFromTexture:texture sourceSlice:0 sourceLevel:0 sourceOrigin:MTLOriginMake(0, 0, 0)
+               sourceSize:MTLSizeMake(width, height, 1) toBuffer:pixels destinationOffset:0
+    destinationBytesPerRow:stride destinationBytesPerImage:stride * height];
+    [copy endEncoding];
+    [command commit];
+    [command waitUntilCompleted];
+    if (command.status != MTLCommandBufferStatusCompleted)
+        HARNESS_FAIL(@"Could not read rendered pixels on %@ (%@)", texture.device.name, command.error);
+    for (NSUInteger y = 0; y < height; y++)
+        memcpy((uint8_t *)output + y * rowBytes, (uint8_t *)pixels.contents + y * stride, rowBytes);
+}
+
 @implementation TestLayer
 + (instancetype)layer {
     TestLayer *layer = [super layer];
@@ -136,17 +177,22 @@ static __weak SGPortRenderer *drawnRenderer;
 - (id<CAMetalDrawable>)nextDrawable {
     drawableRequests++;
     if (!_render) return nil;
+    CGSize pixels = self.drawableSize;
+    if (!isfinite(pixels.width) || !isfinite(pixels.height) || pixels.width < 1 || pixels.height < 1)
+        HARNESS_FAIL(@"Invalid drawable %@ for bounds %@ at scale %g",
+                     NSStringFromCGSize(pixels), NSStringFromCGRect(self.bounds), self.contentsScale);
     MTLTextureDescriptor *desc = [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:self.pixelFormat
-        width:self.bounds.size.width*self.contentsScale height:self.bounds.size.height*self.contentsScale mipmapped:NO];
+        width:pixels.width height:pixels.height mipmapped:NO];
     desc.usage = MTLTextureUsageRenderTarget;
-    desc.storageMode = MTLStorageModeShared;
+    desc.storageMode = MTLStorageModePrivate;
     self.texture = [self.device newTextureWithDescriptor:desc];
+    HARNESS_CHECK(self.texture);
     return (id)self;
 }
 - (NSInteger)firstInk {
     NSUInteger width = _texture.width, height = _texture.height;
     NSMutableData *rgba = [NSMutableData dataWithLength:width*height*4];
-    [_texture getBytes:rgba.mutableBytes bytesPerRow:width*4 fromRegion:MTLRegionMake2D(0,0,width,height) mipmapLevel:0];
+    readTestPixels(_texture, rgba.mutableBytes, width * 4, width, height);
     for (NSUInteger i = 0; i < width*height; i++)
         if (((const uint8_t *)rgba.bytes)[4*i+3]) return i/width;
     HARNESS_FAIL(@"missing shader glyphs");
@@ -488,6 +534,18 @@ static void checkDeallocation(SGPortShader *shader) {
     motionItem = nil;
 }
 
+static void checkHDRPixels(TestLayer *layer, SGPortRenderer *renderer) {
+    HARNESS_CHECK(layer.texture.pixelFormat == MTLPixelFormatRGBA16Float && layer.texture.width >= 2);
+    __fp16 pixels[8] = {0};
+    readTestPixels(layer.texture, pixels, sizeof(pixels), 2, 1);
+    // The first pixel is premultiplied red. Gray is below the gain threshold.
+    double mid = 128.0 / 255.0, gray = pow((mid + .055) / 1.055, 2.4);
+    check(renderer.headroom == 3 && fabs(pixels[0] - 3 * mid) < .01 && fabs(pixels[3] - mid) < .005 &&
+          fabs(pixels[4] - gray) < .005 && pixels[7] == 1,
+          [NSString stringWithFormat:@"HDR at %.2fx, red %.5f alpha %.5f, gray %.5f alpha %.5f",
+           renderer.headroom, (double)pixels[0], (double)pixels[3], (double)pixels[4], (double)pixels[7]]);
+}
+
 static void checkHDR(void) {
     NSInteger originalPosition = SGKaraokePositionMs();
     harnessPosition(1000);
@@ -503,7 +561,9 @@ static void checkHDR(void) {
         "if (min(cloverLyricsTexture.get_width(),min(cloverTextTexture.get_width(),cloverArtworkTexture.get_width())) < 2"
         " || min(min(cloverImage0.get_width(),cloverImage1.get_width()),"
         "min(cloverImage2.get_width(),cloverImage3.get_width())) < 2) return float4(0);"
-        "return p.x < 1 ? float4(.5,0,0,.5) : float4(.5,.5,.5,1);}";
+        // Use the center of an 8-bit quantization bin, clear of the 127/128 tie.
+        "constexpr float mid = 128.0f/255.0f;"
+        "return p.x < 1 ? float4(mid,0,0,mid) : float4(mid,mid,mid,1);}";
     NSURL *file = [NSURL fileURLWithPath:[NSTemporaryDirectory() stringByAppendingPathComponent:NSUUID.UUID.UUIDString]];
     UIGraphicsImageRendererFormat *format = [UIGraphicsImageRendererFormat defaultFormat];
     format.scale = 1;
@@ -523,6 +583,19 @@ static void checkHDR(void) {
     HARNESS_AWAIT(layer.texture || shader.problem);
     HARNESS_CHECK([NSFileManager.defaultManager removeItemAtURL:file error:nil]);
     HARNESS_CHECK(!shader.problem && layer.texture.pixelFormat == MTLPixelFormatBGRA8Unorm && !layer.wantsExtendedDynamicRangeContent);
+    SGPortRenderer *renderer = [view valueForKey:@"renderer"];
+    NSArray *keys = @[@"lyrics", @"artwork", @"text"];
+    NSDictionary *inputs = [renderer dictionaryWithValuesForKeys:keys];
+    for (NSString *key in keys) {
+        id<MTLTexture> texture = [renderer valueForKey:key];
+        check(texture.width >= 2, [NSString stringWithFormat:@"SDR %@ texture width %lu", key, (unsigned long)texture.width]);
+    }
+    uint8_t sdr[8] = {0};
+    HARNESS_CHECK(layer.texture.width >= 2);
+    readTestPixels(layer.texture, sdr, sizeof(sdr), 2, 1);
+    check(!memcmp(sdr, (uint8_t[]){0,0,128,128,128,128,128,255}, sizeof(sdr)),
+          [NSString stringWithFormat:@"SDR BGRA samples %u,%u,%u,%u and %u,%u,%u,%u",
+           sdr[0], sdr[1], sdr[2], sdr[3], sdr[4], sdr[5], sdr[6], sdr[7]]);
     NSNotificationCenter *center = NSNotificationCenter.defaultCenter;
     NSInteger requests = drawableRequests;
     NSUInteger frames = submissions;
@@ -543,13 +616,8 @@ static void checkHDR(void) {
     HARNESS_CHECK(SGPortCompilation().mainCompiles == before.mainCompiles);
     HARNESS_CHECK(layer.wantsExtendedDynamicRangeContent && layer.texture.pixelFormat == MTLPixelFormatRGBA16Float);
     HARNESS_CHECK(CFEqual(CGColorSpaceGetName(layer.colorspace), kCGColorSpaceExtendedLinearSRGB));
-    __fp16 pixels[8];
-    [layer.texture getBytes:pixels bytesPerRow:sizeof(pixels) fromRegion:MTLRegionMake2D(0,0,2,1) mipmapLevel:0];
-    HARNESS_CHECK(fabs(pixels[0]-1.5) < .01 && fabs(pixels[3]-.5) < .01 && fabs(pixels[4]-.216) < .005 && pixels[7] == 1);
-    SGPortRenderer *renderer = drawnRenderer;
-    NSArray *keys = @[@"lyrics", @"artwork", @"text"];
-    NSDictionary *inputs = [renderer dictionaryWithValuesForKeys:keys];
-    HARNESS_CHECK(![inputs.allValues containsObject:NSNull.null]);
+    checkHDRPixels(layer, renderer);
+    HARNESS_CHECK(renderer == drawnRenderer && [inputs isEqual:[renderer dictionaryWithValuesForKeys:keys]]);
     HARNESS_CHECK([renderer valueForKey:@"scene"]);
     [center postNotificationName:UIApplicationDidReceiveMemoryWarningNotification object:nil];
     HARNESS_CHECK(![renderer valueForKey:@"scene"] && !view.hidden);
@@ -557,8 +625,7 @@ static void checkHDR(void) {
     [view requestFrame];
     drainMain();
     HARNESS_CHECK([renderer valueForKey:@"scene"]);
-    [layer.texture getBytes:pixels bytesPerRow:sizeof(pixels) fromRegion:MTLRegionMake2D(0,0,2,1) mipmapLevel:0];
-    HARNESS_CHECK(pixels[7] == 1);
+    checkHDRPixels(layer, renderer);
     for (NSString *event in @[UIApplicationDidEnterBackgroundNotification, UISceneDidEnterBackgroundNotification]) {
         BOOL scene = [event isEqual:UISceneDidEnterBackgroundNotification];
         [center postNotificationName:event object:scene ? view.display : nil];
@@ -570,8 +637,7 @@ static void checkHDR(void) {
         HARNESS_AWAIT([renderer valueForKey:@"scene"] && layer.texture.pixelFormat == MTLPixelFormatRGBA16Float);
         HARNESS_CHECK(!view.hidden && [renderer valueForKey:@"scene"] && layer.texture.pixelFormat == MTLPixelFormatRGBA16Float);
         HARNESS_CHECK([inputs isEqual:[renderer dictionaryWithValuesForKeys:keys]]);
-        [layer.texture getBytes:pixels bytesPerRow:sizeof(pixels) fromRegion:MTLRegionMake2D(0,0,2,1) mipmapLevel:0];
-        HARNESS_CHECK(pixels[7] == 1);
+        checkHDRPixels(layer, renderer);
     }
     for (NSString *name in @[UIScreenBrightnessDidChangeNotification, NSProcessInfoThermalStateDidChangeNotification,
                               UIAccessibilityReduceTransparencyStatusDidChangeNotification, NSProcessInfoPowerStateDidChangeNotification]) {
@@ -638,12 +704,84 @@ static void checkBackdropRecovery(SGPortShader *line) {
         HARNESS_CHECK(layer.superlayer == view.layer && layer.wantsExtendedDynamicRangeContent &&
                       layer.texture.pixelFormat == MTLPixelFormatRGBA16Float);
         __fp16 pixel[4];
-        [layer.texture getBytes:pixel bytesPerRow:sizeof(pixel) fromRegion:MTLRegionMake2D(0,0,1,1) mipmapLevel:0];
+        readTestPixels(layer.texture, pixel, sizeof(pixel), 1, 1);
         HARNESS_CHECK(pixel[2] > 0 && pixel[3] == 1);
     }
     HARNESS_AWAIT(SGShaderPortFieldCoverage(view) == SGShaderPortFieldOnly);
     checkLyricsMotionDemand(view, ^{ [view removeFromSuperview]; });
     [defaults removeObjectForKey:SGKeyShaderPortHDR];
+}
+
+static void checkStaticLyrics(NSURL *here) {
+    NSURL *file = [here URLByAppendingPathComponent:@"../../tweak/layout/Library/Application Support/Retrine.bundle/SpotifixLyrics/Trace.json"];
+    SGPortShader *shader = SGShaderPortRead(file, SGShaderPortSpotLyrics);
+    HARNESS_CHECK(shader.backgroundPass && !shader.problem);
+    shader.bundledLyricVisualiser = YES;
+    TestPage *page = [[TestPage alloc] initWithFrame:CGRectMake(0, 0, 160, 240)];
+    TestSurface *view = [page attach:shader];
+    page.shaderCanvas = view;
+    [view layoutSubviews];
+    HARNESS_AWAIT(SGShaderPortFieldCoverage(view) == SGShaderPortFieldOnly || shader.problem);
+    TestLayer *back = [view valueForKey:@"backdrop"];
+    HARNESS_CHECK(!shader.problem && back.texture.width == 64 && back.texture.height == 96);
+    reducedMotion = harnessPlaying = YES;
+    [view playerStateDidChange:SGPlayerState()];
+    HARNESS_CHECK(links == 1 && readers == 0);
+    void (^tick)(void) = ^{
+        [view setValue:@0 forKey:@"lastFrame"];
+        lastClock.targetTimestamp += .1;
+        [view step:lastClock];
+    };
+    tick();
+    id<MTLTexture> held = back.texture;
+    NSInteger requests = drawableRequests;
+    for (int i = 0; i < 10; ++i) tick();
+    HARNESS_CHECK(drawableRequests == requests + 10 && back.texture == held);
+    [page setValue:@24 forKey:@"fontSize"];
+    tick();
+    HARNESS_CHECK(back.texture != held);
+    held = back.texture;
+    [view stateChanged:[NSNotification notificationWithName:SGShaderPortPaletteReadyNotification object:nil]];
+    tick();
+    HARNESS_CHECK(back.texture != held);
+    held = back.texture;
+    reducedMotion = NO;
+    [view stateChanged:[NSNotification notificationWithName:UIAccessibilityReduceMotionStatusDidChangeNotification object:nil]];
+    tick();
+    HARNESS_CHECK(readers == 1 && back.texture != held);
+    NSInteger position = SGKaraokePositionMs();
+    for (int stall = 0; stall < 4; ++stall) {
+        harnessBuffering = stall == 1;
+        harnessLoading = stall == 2;
+        harnessRate = stall == 0 ? 0 : stall == 3 ? NAN : 2;
+        [view playerStateDidReport:SGPlayerState()];
+        drainMain();
+        HARNESS_CHECK(!links && !readers && !view.hidden && !shader.problem);
+        NSUInteger parked = submissions;
+        for (int i = 0; i < 100; ++i) [view playerStateDidReport:SGPlayerState()];
+        drainMain();
+        HARNESS_CHECK(submissions == parked && !links && !readers);
+        harnessPosition(position + 1000);
+        [view playerStateDidReport:SGPlayerState()];
+        drainMain();
+        HARNESS_CHECK(submissions == parked + 1 && !links && !readers);
+        if (harnessLoading) {
+            [view stateChanged:[NSNotification notificationWithName:UIApplicationWillResignActiveNotification object:nil]];
+            HARNESS_CHECK(!links && !readers && view.hidden);
+            [view stateChanged:[NSNotification notificationWithName:UIApplicationDidBecomeActiveNotification object:nil]];
+            HARNESS_AWAIT(SGShaderPortFieldCoverage(view) == SGShaderPortFieldOnly);
+            HARNESS_CHECK(!links && !readers && !view.hidden);
+        }
+        harnessPosition(position);
+        harnessBuffering = harnessLoading = NO;
+        harnessRate = 1;
+        [view playerStateDidReport:SGPlayerState()];
+        HARNESS_CHECK(links == 1 && readers == 1);
+        tick();
+    }
+    [view removeFromSuperview];
+    harnessPlaying = NO;
+    HARNESS_CHECK(!links && !readers);
 }
 
 static void checkProfiles(void) {
@@ -666,6 +804,14 @@ static void checkProfiles(void) {
     harnessPlaying = YES;
     [view playerStateDidChange:SGPlayerState()];
     HARNESS_CHECK(lastClock.preferredFrameRateRange.maximum <= 30);
+    HARNESS_CHECK(links == 1 && readers == 1);
+    harnessBuffering = YES;
+    [view playerStateDidReport:SGPlayerState()];
+    [view playerStateDidChange:SGPlayerState()];
+    drainMain();
+    HARNESS_CHECK(!links && !readers && !view.hidden && layer.texture == lastFrame);
+    harnessBuffering = NO;
+    [view playerStateDidReport:SGPlayerState()];
     HARNESS_CHECK(links == 1 && readers == 1);
     harnessPlaying = NO;
     [view playerStateDidReport:SGPlayerState()];
@@ -719,6 +865,21 @@ static void checkAmbience(void) {
     layer.render = YES;
     HARNESS_AWAIT(layer.texture || view.shader.problem);
     HARNESS_CHECK(!view.shader.problem && !view.hidden && !links && !readers);
+    // A steady-state frame does not enqueue a main-queue completion. A paused
+    // redraw denied the last slot must still be woken by the previous buffer.
+    drainMain();
+    NSUInteger posts = mainPosts, frames = submissions;
+    [view step:nil];
+    HARNESS_CHECK(mainPosts == posts && submissions == frames + 1);
+    holdSuccess = YES;
+    [view step:nil];
+    HARNESS_CHECK(deliverSuccess && submissions == frames + 2);
+    denyPermit = YES;
+    [view step:nil];
+    HARNESS_CHECK(!denyPermit && mainPosts == posts && submissions == frames + 2);
+    deliverSuccess();
+    deliverSuccess = nil;
+    HARNESS_AWAIT(submissions == frames + 3);
     // A real pick animates while paused. Regular layout and player updates
     // don't renew its deadline or acquire the spectrum reader.
     CFTimeInterval tap = CACurrentMediaTime();
@@ -956,6 +1117,8 @@ void checkSurfaces(void) {
     TestSurface *view = [[TestSurface alloc] initWithShader:shader];
     view.frame = host.bounds;
     [host addSubview:view];
+    TestLayer *layer = (id)view.layer;
+    layer.render = YES;
     NSUInteger cold = SGPortCompilation().libraries;
     withLibraryError(MTLLibraryErrorInternal, ^{
         view.display = [Screen new];
@@ -968,6 +1131,8 @@ void checkSurfaces(void) {
     [center postNotificationName:UIApplicationWillResignActiveNotification object:nil];
     [center postNotificationName:UIApplicationDidBecomeActiveNotification object:nil];
     HARNESS_AWAIT(drawableRequests > 0);
+    HARNESS_CHECK(layer.texture.width == round(view.bounds.size.width * layer.contentsScale));
+    HARNESS_CHECK(layer.texture.height == round(view.bounds.size.height * layer.contentsScale));
     HARNESS_CHECK(SGPortCompilation().libraries == cold + 2);
     HARNESS_CHECK(!links && !readers && !shader.problem);
     harnessPlaying = YES;
@@ -991,30 +1156,37 @@ void checkSurfaces(void) {
     HARNESS_CHECK(links == 1 && readers == 1);
     harnessPlaying = NO;
     NSInteger before = drawableRequests;
+    id<MTLTexture> held = layer.texture;
     [view playerStateDidChange:SGPlayerState()];
     drainMain();
-    HARNESS_CHECK(!links && !readers && drawableRequests == before + 1 && !shader.problem);
+    HARNESS_CHECK(held && !links && !readers && !shader.problem && !view.hidden);
+    HARNESS_CHECK(drawableRequests == before && layer.texture == held);
     [center postNotificationName:SGRPlayerVisibilityDidChangeNotification object:nil];
     drainMain();
-    HARNESS_CHECK(drawableRequests == before + 1);
+    HARNESS_CHECK(drawableRequests == before && layer.texture == held);
     [center postNotificationName:SGShaderPortDidChangeNotification object:@(SGShaderPortSpotPlayer)];
     drainMain();
-    HARNESS_CHECK(!links && !readers && drawableRequests == before + 2);
+    HARNESS_CHECK(!links && !readers && drawableRequests == before + 1 && layer.texture && layer.texture != held);
     [view removeFromSuperview];
+    NSLog(@"Shader surfaces: paused draw, visibility and playback passed");
     checkProfiles();
     checkRecovery(shader);
     checkDeallocation(shader);
+    NSLog(@"Shader surfaces: profiles and recovery passed");
     SGShaderPortSetPick(SGShaderPortSpotPlayer, nil);
     checkPreparation(SGShaderPortSpotPlayer);
     checkPreparation(SGShaderPortSpotLyrics);
     checkHDR();
     checkAmbience();
+    NSLog(@"Shader surfaces: preparation, HDR and ambience passed");
 
     NSURL *here = [[NSURL fileURLWithPath:@(__FILE__)] URLByDeletingLastPathComponent];
+    checkStaticLyrics(here);
     SGPortShader *line = SGShaderPortRead([here URLByAppendingPathComponent:@"fixtures/lyrics/line.metal"], SGShaderPortSpotLyrics);
     HARNESS_CHECK(line.linePass && !line.problem);
     checkBackdropRecovery(line);
     TestPage *page = [[TestPage alloc] initWithFrame:CGRectMake(0, 0, 240, 320)];
     [page exercise:line];
     [[[TestPage alloc] initWithFrame:page.bounds] exerciseFailure:line];
+    NSLog(@"Shader surfaces: lyric backdrops, placement and recovery passed");
 }

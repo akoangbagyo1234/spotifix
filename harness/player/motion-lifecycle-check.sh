@@ -1,8 +1,8 @@
 #!/bin/sh
 # The player clip's lifecycle (issue #82), compiled from the production sources: PlayerField.x's visibility and
 # close-pending state with its appearance hook bodies, transition-end observer and SGRPlayerConfigureField, and
-# PlayerMotion.x's consumerVisible, brieflyUnseen, alreadyShowing, show, lifecycleChanged, beginTrack and the
-# follower's found block with the %ctor's observer loop.
+# PlayerMotion.x's visibility, clip routing and teardown, lifecycleChanged, beginTrack and the follower's found block
+# with the %ctor's observer loop.
 # Runs as a Mac Catalyst process with doubles for the clip's view, the follower and the poster; no simulator.
 #   sh harness/player/motion-lifecycle-check.sh        (from the repository root; SRC=<tweak/Sources> for another tree)
 set -eu
@@ -26,6 +26,15 @@ def one(pattern, source, what):
     if len(found) != 1:
         raise SystemExit(f"expected one {what}, found {len(found)}")
     return found[0]
+
+# Only the extracted visibility checks see the simulated window. UIKit needs
+# the real UIView.window when the live teardown path removes a clip.
+def fixture_windows(source):
+    source = re.sub(r"\b(view|field|sg_field|SGRPlayerField\(\))\.window\b", r"fixtureWindow(\1)", source)
+    return source.replace("SGRVisibleRectInWindow(", "fixtureVisibleRect(")
+
+restyle = (pathlib.Path(sys.argv[1]).parent.parent / "Kit/SGRRestyle.h").read_text()
+viewport = one(r"^static inline CGRect SGRVisibleRectInWindow\(UIView \*view\) \{\n.*?^\}\n", restyle, "viewport")
 
 # The visibility state, up to the morph's coverage hooks (Logos).
 start = field.index("static __weak SGRArtworkField *sg_field;")
@@ -61,12 +70,28 @@ configure = one(r"^static SGRPlayerBackgroundKind noClipFieldKind\(void\) \{\n.*
 header = pathlib.Path(sys.argv[1]).with_name("Player.h").read_text()
 kinds = one(r"^typedef NS_ENUM\(NSInteger, SGRPlayerBackgroundKind\) \{\n.*?^\};\n", header, "SGRPlayerBackgroundKind")
 kinds += one(r"^static inline BOOL SGRPlayerBackgroundFromArtwork\(.*?^\}\n", header, "SGRPlayerBackgroundFromArtwork")
+for key in ("SGRKeyPlayerBackground", "SGRKeyPlayerMotion", "SGRKeyPlayerArtworkBackground"):
+    kinds += one(r"^#define " + key + r" [^\n]+\n", header, key)
 (out / "kinds.inc").write_text(kinds)
+for name in ("SGRPlayerArtworkBackground", "SGRPlayerBackground"):
+    configure = one(r"^SGRPlayerBackgroundKind " + name + r"\(void\) \{\n.*?^\}\n", field, name) + configure
 configure += one(r"^SGRPlayerBackgroundKind SGRPlayerRenderedBackground\(void\) \{\n.*?^\}\n", field, "SGRPlayerRenderedBackground")
-hold = one(r"^void SGRPlayerHoldField\(void\) \{\n.*?^\}\n", field, "SGRPlayerHoldField")
-(out / "field.inc").write_text((region + "\n" + "\n".join(hooks) + "\n" + configure + hold).replace(STATE, "harnessAppState"))
+hold = one(r"^static BOOL sg_fieldAdvancing;.*?^static BOOL fieldHeld\(BOOL withoutClip\) \{\n.*?^\}\n",
+           field, "playback clock and field hold")
+hold += one(r"^void SGRPlayerHoldField\(void\) \{\n.*?^\}\n", field, "SGRPlayerHoldField")
+report = one(r"^- \(void\)playerStateDidReport:\(SPTPlayerState \*\)state \{\n(.*?)^\}\n", field, "cover watcher report")
+hold += "static void field_report(SPTPlayerState *state) {\n" + report + "}\n"
+field_code = viewport + "\n" + region + "\n" + "\n".join(hooks) + "\n" + configure + hold
+(out / "field.inc").write_text(fixture_windows(field_code).replace(STATE, "harnessAppState"))
 
 parts = []
+parts.append(one(r"^static BOOL sg_covering;.*?^static void updateFieldCoverage\(void\) \{\n.*?^\}\n",
+                 motion, "field coverage and pager ownership"))
+parts.append(one(r"^static void cover\(BOOL covering\) \{\n.*?^\}\n", motion, "cover"))
+parts.append(one(r"^static BOOL sg_overlayOwnsCover;.*?^void SGRPlayerMotionCoverReplaced\(BOOL replaced\) \{\n.*?^\}\n",
+                 motion, "overlay ownership"))
+parts.append(one(r"^static void fadeCoverMask\(.*?^\}\n", motion, "fadeCoverMask"))
+parts.append(one(r"^static void setCoverShown\(BOOL shown, BOOL animated\) \{\n.*?^\}\n", motion, "setCoverShown"))
 parts.append(one(r"^static BOOL sg_stageTakesCover;.*?^BOOL SGRPlayerCoverHidden\(void\) \{\n.*?^\}\n",
                  motion, "cover visibility policy"))
 for pattern, what in (
@@ -76,14 +101,27 @@ for pattern, what in (
         (r"^static BOOL seen\(UIView \*view\) \{\n.*?^\}\n", "seen"),
         (r"^static BOOL consumerVisible\(void\) \{\n.*?^\}\n", "consumerVisible"),
         (r"^static BOOL brieflyUnseen\(void\) \{\n.*?^\}\n", "brieflyUnseen"),
+        (r"^static void clear\(BOOL animated\) \{\n.*?^\}\n", "clear"),
+        (r"^static void showInCover\(NSString \*track, NSURL \*file, UIImage \*poster\) \{\n.*?^\}\n", "showInCover"),
+        (r"^static void showBehind\(NSString \*track, NSString \*name, .*?^\}\n", "showBehind"),
+        (r"^typedef NS_ENUM\(NSInteger, SGRClipSlot\).*?^static SGRClipSlot clipSlot\(.*?^\}\n", "clipSlot"),
+        (r"^static void presentClip\(NSString \*track, NSURL \*file, UIImage \*poster, BOOL canvas\) \{\n.*?^\}\n", "presentClip"),
         (r"^static BOOL alreadyShowing\(NSString \*track, NSURL \*file\) \{\n.*?^\}\n", "alreadyShowing"),
+        (r"^static BOOL repositionClip\(void\) \{\n.*?^\}\n", "repositionClip"),
         (r"^static BOOL showStill\(void\) \{\n.*?^\}\n", "showStill"),
+        (r"^void SGRPlayerStillChanged\(void\) \{\n.*?^\}\n", "SGRPlayerStillChanged"),
         (r"^static void clipFailed\(NSString \*track\) \{\n.*?^\}\n", "clipFailed"),
         (r"^static void show\(NSString \*track, NSURL \*file\) \{\n.*?^\}\n", "show"),
         (r"^static void lifecycleChanged\(NSNotificationName name\) \{\n.*?^\}\n", "lifecycleChanged"),
         (r"^BOOL SGRPlayerTrackHasNoClip\(void\) \{\n.*?^\}\n", "SGRPlayerTrackHasNoClip"),
+        (r"^void SGRPlayerBackgroundDidChange\(void\) \{\n.*?^\}\n", "SGRPlayerBackgroundDidChange"),
         (r"^static BOOL beginTrack\(NSString \*track\) \{\n.*?^\}\n", "beginTrack")):
-    parts.append(one(pattern, motion, what))
+    body = one(pattern, motion, what)
+    if what in ("seen", "consumerVisible", "brieflyUnseen") and re.search(r"\.window\b", fixture_windows(body)):
+        raise SystemExit(f"PlayerMotion.x: {what} still reads a detached UIKit window")
+    if what == "clear":
+        body = body.replace("{\n", "{\n    clears++;\n    lastClearAnimated = animated;\n", 1)
+    parts.append(body)
 # The follower's answer for a walk, as a function.
 found = one(r"^    \} found:\^\(NSString \*uri, NSURL \*file\) \{\n(.*?)^    \}\];\n", motion, "the follower's found block")
 parts.append("static void motion_found(NSString *uri, NSURL *file) {\n" + found + "}\n")
@@ -94,7 +132,7 @@ for name in ("UIApplicationWillResignActiveNotification", "UIApplicationDidBecom
         raise SystemExit(f"PlayerMotion.x: the lifecycle observers lack {name}")
 power = one(r"^    __block BOOL allowed = motionAllowed\(\).*?^    \}\n", motion, "motion eligibility observers")
 parts.append("static void motion_observe(void) {\n" + loop + power + "}\n")
-(out / "motion.inc").write_text("\n".join(parts).replace(STATE, "harnessAppState")
+(out / "motion.inc").write_text(fixture_windows("\n".join(parts)).replace(STATE, "harnessAppState")
                                .replace("SGURIString(SGPlayerState().track.URI)", "harnessPlayingURI"))
 
 events_start = events.index("NSString *const SGPlayerTransitionNotification")
@@ -109,6 +147,6 @@ PY
 SDK=$(xcrun --sdk macosx --show-sdk-path)
 xcrun clang -target "$(uname -m)-apple-ios17.0-macabi" -isysroot "$SDK" \
     -iframework "$SDK/System/iOSSupport/System/Library/Frameworks" -fobjc-arc -Wall -Wno-unused-variable \
-    -Wno-unused-function -I"$SRC" -I"$OUT" -I"$HERE/.." "$HERE/motion-lifecycle-check.m" \
+    -Wno-unused-function -DSG_CLOVER=1 -I"$SRC" -I"$OUT" -I"$HERE/.." "$HERE/motion-lifecycle-check.m" \
     -framework UIKit -framework Foundation -framework CoreGraphics -framework QuartzCore -o "$OUT/motion-lifecycle"
 "$OUT/motion-lifecycle"
