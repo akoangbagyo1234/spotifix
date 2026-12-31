@@ -4,6 +4,8 @@
 #import "Shared/LikedSongs/ArtistList.h"
 #import "Shared/LikedSongs/TrackActions.inc"
 #import "Shared/LikedSongs/LikedSearch.h"
+#import "Shared/MixCompatibility/MixCompatibility.h"
+#import "Shared/ListeningTools/LibraryActions.h"
 #import "Shared/Player/PlayerState.h"
 #import "Shared/Player/TrackPlayback.h"
 #import "Shared/SpotifyMetadata/SGSpotifyAlbumTracks.h"
@@ -83,6 +85,10 @@ static NSArray<UIAction *> *trackActions(SGTrackSearchResults *panel, UIView *pa
         image:[UIImage systemImageNamed:@"text.line.first.and.arrowtriangle.forward"] identifier:nil handler:^(UIAction *action) {
             SGQueueTracksWithConfirmation(@[uri], weak.window);
         }]];
+    UIAction *compare = SGMixCompatibilityAction(uri);
+    if (compare) [actions addObject:compare];
+    UIAction *save = SGListenLaterAction(uri);
+    if (save) [actions addObject:save];
     if (trackMenuButton(albumList(page), uri)) {
         [actions addObject:[UIAction actionWithTitle:SGL(@"settings.album.hide.more.title", @"More options")
             image:[UIImage systemImageNamed:@"ellipsis"] identifier:nil handler:^(UIAction *action) {

@@ -40,6 +40,7 @@
 // UIKit's own calls around a drag (the ones Spotify's queue screen answers), so a report coming in meanwhile does not
 // reload the list under the finger.
 - (void)tableView:(UITableView *)table willBeginReorderingRowAtIndexPath:(NSIndexPath *)path {
+    _moveFocus = nil;
     if (!_musicStyle || _query.length) return;
     if (_reordering) [self finishReordering:SGRQueueDragReplaced];
     _dragGeneration++;
@@ -176,7 +177,7 @@
     SGLog(@"redesign queue: drag %tu move %ld:%ld to %ld:%ld (active %d)", _dragGeneration, (long)from.section,
           (long)from.row, (long)to.section, (long)to.row, _reordering);
     if (!_reordering) {
-        // No matching lift (e.g. an accessibility move): no known base for this drop.
+        // Without a matching lift there is no known base for this drop. VoiceOver has its own actions below.
         if (![self queueIsVisible]) {
             _signature = nil;
             return;
@@ -242,6 +243,105 @@ static NSArray *movedTracks(NSArray *tracks, SPTPlayerTrack *moving, SPTPlayerTr
     if (place == at) return nil;
     [next insertObject:moving atIndex:place];
     return next;
+}
+
+- (NSString *)positionForCell:(SGRQueueTrackCell *)cell {
+    NSIndexPath *path = [self.tableView indexPathForCell:cell];
+    if (!path) return nil;
+    SGRQueueGroup *group = [self groupAt:path.section];
+    if (_query.length || !group.upcoming || path.row >= (NSInteger)group.tracks.count) return nil;
+    return [NSString stringWithFormat:SGL(@"settings.player.queue.position", @"Position %ld of %ld"),
+            (long)path.row + 1, (long)group.tracks.count];
+}
+
+// Unlike a drag, a custom action has no lift or deferred drop. It needs a settled, editable queue
+// both when offered and when invoked. Bind it to the exact group, even if a refresh keeps the cell.
+- (BOOL)canMoveFrom:(NSIndexPath *)path group:(SGRQueueGroup *)group {
+    return group && group == [self groupAt:path.section] && path.row < (NSInteger)group.tracks.count &&
+        !_reordering && !_finishingDrop && !_heldRead && !_heldShow && !_pendingMove && !_needsSync &&
+        !_displayedDJ && !_fetching && !_submittedKey && _snapshot && [_completedKey isEqual:_reportedKey] &&
+        [self tableView:self.tableView canMoveRowAtIndexPath:path] && [self queueIsVisible];
+}
+
+- (BOOL)moveCell:(SGRQueueTrackCell *)cell from:(NSIndexPath *)from to:(NSIndexPath *)to group:(SGRQueueGroup *)group {
+    UITableView *table = self.tableView;
+    if (!cell.window || from.section != to.section || ![[table indexPathForCell:cell] isEqual:from] ||
+        ![self canMoveFrom:from group:group]) return NO;
+    SPTPlayerState *state = SGPlayerState();
+    NSArray *key = _reportedKey;
+    id player = _reportPlayer;
+    if (player != SGPublishedPlayer() || ![key isEqual:reportKey(state)]) return NO;
+    id<SGRQueueSnapshot> snapshot = _snapshot;
+    if (snapshot.track != state.track && ![historyKey(snapshot.track) isEqual:historyKey(state.track)]) return NO;
+    SPTPlayerTrack *moving = [self trackAt:from], *neighbor = [self trackAt:to];
+    NSArray *next = snapshot.nextTracks;
+    if (!moving || !neighbor) return NO;
+    NSArray *visible = queueTracks(next, kMaxRows, NO);
+    if (visible.count != _tracks.count || visible.count != _trackSources.count) return NO;
+    // Even an unchanged pair can have a stale destination if another row split or joined its section.
+    for (NSUInteger i = 0; i < visible.count; i++) {
+        if (visible[i] != _tracks[i] || sourceOf(visible[i]) != _trackSources[i].integerValue) return NO;
+    }
+    if (uniqueOccurrence(next, moving) != moving || uniqueOccurrence(next, neighbor) != neighbor) return NO;
+    NSArray *moved = movedTracks(next, moving, neighbor, to.row > from.row);
+    if (!moved) return NO;
+
+    [self submitTracks:moved snapshot:snapshot];
+    if (player != _reportPlayer || _query.length || ![self queueIsVisible]) return YES;
+    if (_reportedKey == key && _optimisticMove) {
+        CGFloat offset = table.contentOffset.y;
+        _tracks = queueTracks(moved, kMaxRows, NO);
+        [self presentGroupsRestoring:^{ [self restoreOffsetY:offset]; }];
+        [self focusMoveTo:to confirming:nil];
+    } else if (sameQueuePlayback(key, _reportedKey)) {
+        if (_optimisticMove && _fetching && ![_submittedKey isEqual:_reportedKey.firstObject]) {
+            // This one read will settle the move. Do not focus the old occupant of the destination.
+            _moveFocus = [SGRQueueMoveFocus new];
+            _moveFocus.source = cell;
+            _moveFocus.moving = moving;
+            _moveFocus.destination = to;
+        } else [self focusMoveTo:to confirming:moving];
+    }
+    return YES;
+}
+
+- (void)focusMoveTo:(NSIndexPath *)to confirming:(SPTPlayerTrack *)moving {
+    if (moving) {
+        SPTPlayerState *state = SGPlayerState();
+        id<SGRQueueSnapshot> queue = _snapshot;
+        if (![self canMoveFrom:to group:[self groupAt:to.section]] || _reportPlayer != SGPublishedPlayer() ||
+            ![_reportedKey isEqual:reportKey(state)] ||
+            (queue.track != state.track && ![historyKey(queue.track) isEqual:historyKey(state.track)]) ||
+            uniqueOccurrence(queue.nextTracks, moving) != [self trackAt:to]) return;
+    }
+    UITableView *table = self.tableView;
+    [table scrollToRowAtIndexPath:to atScrollPosition:UITableViewScrollPositionNone animated:NO];
+    CGFloat top = CGRectGetMinY([table rectForRowAtIndexPath:to]);
+    if (top < table.contentOffset.y + _cut) [self restoreOffsetY:top - _cut];
+    [table layoutIfNeeded];
+    UITableViewCell *target = [table cellForRowAtIndexPath:to];
+    if (target) UIAccessibilityPostNotification(UIAccessibilityLayoutChangedNotification, target);
+}
+
+- (NSArray<UIAccessibilityCustomAction *> *)moveActionsForCell:(SGRQueueTrackCell *)cell {
+    NSIndexPath *from = [self.tableView indexPathForCell:cell];
+    if (!from || !cell.window) return nil;
+    SGRQueueGroup *group = [self groupAt:from.section];
+    if (![self canMoveFrom:from group:group]) return nil;
+    __weak typeof(self) weakSelf = self;
+    __weak SGRQueueTrackCell *weakCell = cell;
+    __weak SGRQueueGroup *weakGroup = group;
+    NSMutableArray *actions = [NSMutableArray arrayWithCapacity:2];
+    for (NSInteger step = -1; step <= 1; step += 2) {
+        NSInteger row = from.row + step;
+        if (row < 0 || row >= (NSInteger)group.tracks.count) continue;
+        NSIndexPath *to = [NSIndexPath indexPathForRow:row inSection:from.section];
+        NSString *title = step < 0 ? SGL(@"settings.player.queue.move_up", @"Move Up") : SGL(@"settings.player.queue.move_down", @"Move Down");
+        [actions addObject:[[UIAccessibilityCustomAction alloc] initWithName:title actionHandler:^BOOL(UIAccessibilityCustomAction *action) {
+            return [weakSelf moveCell:weakCell from:from to:to group:weakGroup];
+        }]];
+    }
+    return actions;
 }
 
 - (void)submitTracks:(NSArray *)next snapshot:(id<SGRQueueSnapshot>)snapshot {

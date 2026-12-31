@@ -51,6 +51,28 @@ static UIImage *coverCopy(CGSize size) {
     }];
 }
 
+static void checkPlaylistEntry(void) {
+    UIViewController *page = [_TtC35ListUXPlatform_FreeTierPlaylistImpl17FTPViewController new];
+    page.view = [[UIView alloc] initWithFrame:CGRectMake(0, 0, 390, 844)];
+    SGRPlaylistHero *hero = [[SGRPlaylistHero alloc] initWithFrame:CGRectMake(0, 0, 390, 362)];
+    [page.view addSubview:hero];
+    UIImageView *source = [[UIImageView alloc] initWithFrame:CGRectMake(0, 0, 238, 238)];
+    [hero followCover:source];
+    // Even if the first several layouts have no cover, the field stays below the live
+    // header and no opaque placeholder can be inserted over it.
+    for (int pass = 0; pass < 2; ++pass) {
+        [page viewDidLayoutSubviews];
+        HARNESS_CHECK([page.view.subviews.firstObject isKindOfClass:SGRArtworkField.class]);
+        HARNESS_CHECK(page.view.subviews.lastObject == hero && !hero.hidden && hero.alpha == 1);
+        HARNESS_CHECK(!SGRPlaylistResolvedColor(hero));
+    }
+    source.image = coverCopy(source.bounds.size);
+    HARNESS_CHECK(hero.picture.image == source.image);
+    HARNESS_CHECK(![hero.picture.layer animationForKey:@"sgr.playlist.firstCover"]); // Still offscreen.
+    [page viewDidLayoutSubviews];
+    HARNESS_CHECK(page.view.subviews.lastObject == hero);
+}
+
 static void checkCollapsingCover(void) {
     SGRPlaylistHero *hero = [[SGRPlaylistHero alloc] initWithFrame:CGRectMake(0, 0, 390, 362)];
     CGRect rest = CGRectMake(0, 0, 238, 238);
@@ -99,6 +121,167 @@ static void checkCollapsingCover(void) {
 
 #ifdef SGR_PLAYLIST_DETAIL
 #import "../album/detail-style-check.h"
+#import "Redesigned/Kit/SGRPlaybackGlass.h"
+
+@interface PlaylistLightPalette : NSObject @end
+@implementation PlaylistLightPalette
+- (UIUserInterfaceStyle)style { return UIUserInterfaceStyleLight; }
+@end
+
+static void checkLikedHeader(void) {
+    UIView *page = [[UIView alloc] initWithFrame:CGRectMake(0, 0, 390, 844)];
+    UIView *layout = [[UIView alloc] initWithFrame:CGRectMake(0, 0, 390, 238)];
+    [page addSubview:layout];
+    SGRPlaylistHeaderInfo *info = [[SGRPlaylistHeaderInfo alloc] initWithFrame:layout.bounds];
+    [layout addSubview:info];
+    SGRPlayCapsule *play = [info valueForKey:@"play"];
+    SGRLikedBackdrop *backdrop = likedBackdrop(page, YES);
+    info.likedBackdrop = backdrop;
+    if (!SGCurrentVisualMode()) HARNESS_CHECK(!play.glassFill && [play.fillColor isEqual:UIColor.whiteColor]);
+    SGVisualMode mode = SGCurrentVisualMode() ?: SGModeAurora;
+    UIColor *shade = SGRModePlaylistFillFor(mode);
+    [info usePlaylistGlassWithTint:SGRModeTintFor(mode) accent:SGRModeAccentFor(mode) fill:shade];
+    info.likedBackdrop = likedBackdrop(page, YES);
+    UIButton *source = [UIButton new];
+    source.accessibilityLabel = @"Play";
+    [info showShuffle:nil play:source trailing:nil trailingFallback:nil playColor:nil];
+    [info layoutIfNeeded];
+    [play layoutIfNeeded];
+    HARNESS_CHECK(play.source == source && [play.accessibilityLabel isEqual:source.accessibilityLabel] && !play.fillColor);
+    UIColor *tint = play.glassFill;
+    HARNESS_CHECK(tint && CGColorGetAlpha(tint.CGColor) > 0 && CGColorGetAlpha(tint.CGColor) < .25);
+    HARNESS_CHECK([[tint colorWithAlphaComponent:1] isEqual:[shade colorWithAlphaComponent:1]]);
+    BOOL opaque = SGRReduceTransparency() || SGRIncreaseContrast() ||
+                  play.traitCollection.accessibilityContrast == UIAccessibilityContrastHigh;
+    UIView *pane = play.subviews.firstObject;
+    UIColor *expected = opaque ? [shade colorWithAlphaComponent:1] : tint;
+    HARNESS_CHECK(SGRIsGlassShape(pane) && [SGRPlaylistPlaySurface(pane).backgroundColor isEqual:expected]);
+    play.traitOverrides.accessibilityContrast = UIAccessibilityContrastHigh;
+    [play updateTraitsIfNeeded];
+    [play setNeedsLayout];
+    [play layoutIfNeeded];
+    HARNESS_CHECK([SGRPlaylistPlaySurface(play.subviews.firstObject).backgroundColor isEqual:[shade colorWithAlphaComponent:1]]);
+    [play.traitOverrides removeTrait:UITraitAccessibilityContrast.class];
+    [play updateTraitsIfNeeded];
+    [play setNeedsLayout];
+    [play layoutIfNeeded];
+    HARNESS_CHECK([SGRPlaylistPlaySurface(play.subviews.firstObject).backgroundColor isEqual:expected]);
+    SGRSetTokenTheme(@{@"detail":(id)[PlaylistLightPalette new]});
+    [info sgr_refreshTheme];
+    HARNESS_CHECK([play.glassFill isEqual:shade]);
+    SGRSetTokenTheme(nil);
+    [info sgr_refreshTheme];
+    HARNESS_CHECK([play.glassFill isEqual:tint]);
+
+    CAGradientLayer *wash = (id)backdrop.layer, *fade = (id)wash.mask;
+    HARNESS_CHECK(!backdrop.userInteractionEnabled && [fade isKindOfClass:CAGradientLayer.class]);
+    HARNESS_CHECK(fade.startPoint.x == fade.endPoint.x && wash.startPoint.x != wash.endPoint.x);
+    HARNESS_CHECK(CGColorGetAlpha((__bridge CGColorRef)fade.colors.firstObject) == 1 &&
+                  CGColorGetAlpha((__bridge CGColorRef)fade.colors.lastObject) == 0);
+    for (NSNumber *offset in @[@0, @78, @(-42), @300, @0]) {
+        layout.frame = CGRectMake(0, -offset.doubleValue, 390, 238);
+        [info clipUnderTopBar];
+        HARNESS_CHECK(CGRectEqualToRect(fade.frame, CGRectMake(0, 0, 390, MAX(0, 238 - offset.doubleValue))));
+    }
+    page.frame = CGRectMake(0, 0, 844, 390);
+    layout.frame = CGRectMake(0, 0, 844, 196);
+    info.frame = layout.bounds;
+    [info clipUnderTopBar];
+    HARNESS_CHECK(CGRectEqualToRect(fade.frame, layout.frame));
+    NSUserDefaults *defaults = NSUserDefaults.standardUserDefaults;
+    id saved = [defaults objectForKey:SGRKeyLikedStyle];
+    [defaults setInteger:0 forKey:SGRKeyLikedStyle];
+    SGRFollowLikedStyle(wash);
+    NSArray *original = wash.colors;
+    [defaults setInteger:3 forKey:SGRKeyLikedStyle];
+    [NSNotificationCenter.defaultCenter postNotificationName:SGRLikedStyleChanged object:nil];
+    HARNESS_CHECK(![wash.colors isEqual:original] && wash.mask == fade);
+    [defaults setObject:saved forKey:SGRKeyLikedStyle];
+    [NSNotificationCenter.defaultCenter postNotificationName:SGRLikedStyleChanged object:nil];
+    info.likedBackdrop = likedBackdrop(page, NO);
+    HARNESS_CHECK(!backdrop.superview && [play.glassFill isEqual:shade]);
+
+    UINavigationItem *item = [UINavigationItem new];
+    UIBarButtonItem *select = [UIBarButtonItem new], *native = [UIBarButtonItem new];
+    objc_setAssociatedObject(item, SGLikedBarButtonsKey(), @[select], OBJC_ASSOCIATION_RETAIN_NONATOMIC);
+    // The below-26 fixture exercises the glass directly with the navigation hook off.
+    NSArray *expectedItems = SGRedesignedUI() ? @[native, select] : @[native];
+    [item setRightBarButtonItems:@[native] animated:YES];
+    HARNESS_CHECK([item.rightBarButtonItems isEqual:expectedItems]);
+    [item setRightBarButtonItems:nil animated:NO];
+    HARNESS_CHECK(SGRedesignedUI() ? [item.rightBarButtonItems isEqual:@[select]] : !item.rightBarButtonItems.count);
+    objc_setAssociatedObject(item, SGLikedBarButtonsKey(), nil, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
+    [item setRightBarButtonItems:nil animated:NO];
+    HARNESS_CHECK(!item.rightBarButtonItems.count);
+}
+
+static void checkPlaylistActions(void) {
+    setMaterial(NO);
+    UIButton *play = [UIButton new], *shuffle = [UIButton new], *add = [UIButton new];
+    for (int rtl = 0; rtl <= 1; ++rtl) {
+        SGRPlaylistHeaderInfo *info = [[SGRPlaylistHeaderInfo alloc] initWithFrame:CGRectMake(0,0,390,230)];
+        [info usePlaylistGlassWithTint:SGRModeTintFor(SGModeAurora) accent:SGRModeAccentFor(SGModeAurora)
+                                  fill:SGRModePlaylistFillFor(SGModeAurora)];
+        info.semanticContentAttribute = rtl ? UISemanticContentAttributeForceRightToLeft : UISemanticContentAttributeForceLeftToRight;
+        UILabel *title = [info valueForKey:@"title"], *creator = [info valueForKey:@"creator"], *length = [info valueForKey:@"length"];
+        SGRPlayCapsule *center = [info valueForKey:@"play"];
+        SGRMirrorButton *first = [info valueForKey:@"shuffle"], *last = [info valueForKey:@"trailing"];
+        UIImageView *glyph = [center valueForKey:@"glyph"];
+        for (NSUInteger i = 0; i < 8; ++i) {
+            NSUInteger mask = i % 4;
+            CGFloat width = i < 4 ? 390 : 300;
+            info.frame = CGRectMake(0,0,width,230);
+            showDetails(info, @"Sade Mix", @"Made for you", @"3h 38m", @"Listening together", width - 40);
+            play.accessibilityLabel = @"Play";
+            [info showShuffle:(mask & 1) ? shuffle : nil play:play trailing:(mask & 2) ? add : nil
+             trailingFallback:nil playColor:UIColor.blackColor];
+            [info setNeedsLayout];
+            [info layoutIfNeeded];
+            [center layoutIfNeeded];
+            HARNESS_CHECK(!center.hidden && center.systemGlyph && !center.fillColor && glyph.image.isSymbolImage);
+            HARNESS_CHECK(!center.layer.borderWidth && fabs(center.center.x - width / 2) <= .5);
+            HARNESS_CHECK(center.round == (mask && width == 300));
+            HARNESS_CHECK(center.round ? center.bounds.size.width == 48 : center.bounds.size.width >= 148);
+            HARNESS_CHECK(first.hidden == !(mask & 1) && last.hidden == !(mask & 2));
+            HARNESS_CHECK(title.textAlignment == NSTextAlignmentCenter && info.descriptionLabel.textAlignment == NSTextAlignmentCenter);
+            NSAttributedString *displayed = info.descriptionLabel.attributedText;
+            showDetails(info, @"Sade Mix", @"Made for you", @"3h 38m", @"Listening together", width - 40);
+            HARNESS_CHECK([displayed isEqual:info.descriptionLabel.attributedText] &&
+                          info.descriptionLabel.textAlignment == NSTextAlignmentCenter);
+            HARNESS_CHECK(creator.center.y == length.center.y && ((creator.center.x > length.center.x) == rtl));
+            HARNESS_CHECK(fabs(CGRectGetMidX(CGRectUnion(creator.frame, length.frame)) - width / 2) <= .5);
+            HARNESS_CHECK(CGRectGetMaxY(title.frame) < CGRectGetMinY(creator.frame) &&
+                          CGRectGetMaxY(length.frame) < CGRectGetMinY(info.descriptionLabel.frame) &&
+                          CGRectGetMaxY(info.descriptionLabel.frame) < CGRectGetMinY(center.frame));
+            for (UIView *button in @[first, center, last]) {
+                if (button.hidden) continue;
+                [button layoutIfNeeded];
+                UIView *glass = button.subviews.firstObject;
+                HARNESS_CHECK(SGRIsGlassShape(glass) && CGRectEqualToRect(glass.frame, button.bounds));
+                HARNESS_CHECK(CGRectGetMinX(button.frame) >= 20 && CGRectGetMaxX(button.frame) <= width - 20);
+                if (button == first) HARNESS_CHECK(CGRectGetMinX(center.frame) - CGRectGetMaxX(first.frame) == 16);
+                if (button == last) HARNESS_CHECK(CGRectGetMinX(last.frame) - CGRectGetMaxX(center.frame) == 16);
+                for (CALayer *layer in button.layer.sublayers)
+                    HARNESS_CHECK(![layer isKindOfClass:CAShapeLayer.class] && ![layer isKindOfClass:CAGradientLayer.class]);
+            }
+            CGRect before = center.frame;
+            UIView *glass = center.subviews.firstObject;
+            UIImage *playGlyph = glyph.image;
+            play.accessibilityLabel = @"일시 정지";
+            [center feedFrom:play];
+            [info setNeedsLayout];
+            [info layoutIfNeeded];
+            [center layoutIfNeeded];
+            HARNESS_CHECK(CGRectEqualToRect(center.frame, before) && center.subviews.firstObject == glass);
+            HARNESS_CHECK(glyph.image.isSymbolImage && ![glyph.image isEqual:playGlyph] && [center.accessibilityLabel isEqual:play.accessibilityLabel]);
+        }
+        [info showTitle:@"Mix" creator:[@"Creator" stringByPaddingToLength:120 withString:@" playlist" startingAtIndex:0]
+                 length:@"3h 38m" about:nil];
+        [info layoutIfNeeded];
+        HARNESS_CHECK(CGRectGetMaxY(creator.frame) < CGRectGetMinY(length.frame));
+        HARNESS_CHECK(CGRectGetMaxY(length.frame) < CGRectGetMinY(center.frame));
+    }
+}
 static void checkShuffle(SGRHeaderInfo *info, BOOL rtl) {
     info.semanticContentAttribute = rtl ? UISemanticContentAttributeForceRightToLeft : UISemanticContentAttributeForceLeftToRight;
     UIButton *button = [UIButton new];
@@ -158,6 +341,49 @@ static void checkShuffle(SGRHeaderInfo *info, BOOL rtl) {
     HARNESS_CHECK(arrows.subviews.firstObject.hidden && [arrows.tintColor isEqual:SGRPrimary()]);
     NSLog(@"[harness] PASS %@ shuffle: picker/player glyph changes with unchanged dot and late values", rtl ? @"RTL" : @"LTR");
 }
+@interface SGRGlassShape : UIVisualEffectView
+- (UIView *)_flexInteractionGestureView;
+@end
+
+static void checkPillOwner(NSString *name, UIView *glass, UIView *expected, SGRGlassShape *probe) {
+    UIView *host = glass.superview;
+    BOOL find = [host isKindOfClass:UIControl.class];
+    HARNESS_CHECK(host && !glass.hidden && !glass.userInteractionEnabled && glass.accessibilityElementsHidden);
+    if (find) HARNESS_CHECK(host == expected && !host.userInteractionEnabled);
+    else HARNESS_CHECK([host hitTest:CGPointMake(20,20) withEvent:nil] == expected);
+
+    // The OS version alone doesn't tell us which material the factory made.
+    // A solid UIView also responds to UIKit's private selector, returning itself.
+    SGPaneKind kind = SGGlassPaneKind();
+    if (kind == SGPaneLegacy) {
+        HARNESS_CHECK([glass isKindOfClass:SGLegacyGlassView.class]);
+        HARNESS_CHECK(SGGlassTouchEnabled(glass) == !SGRReduceTransparency());
+        BOOL active = SGGlassTouchEnabled(glass) && (find || expected != host);
+        HARNESS_CHECK(expected.gestureRecognizers.count == (active ? 1 : 0));
+        if (active) HARNESS_CHECK(!expected.gestureRecognizers.firstObject.cancelsTouchesInView);
+    } else if (kind == SGPaneBlur) {
+        HARNESS_CHECK([glass isKindOfClass:UIVisualEffectView.class] && [glass conformsToProtocol:@protocol(SGAdaptiveGlass)]);
+        HARNESS_CHECK(!expected.gestureRecognizers.count);
+    } else if (SGRReduceTransparency()) {
+        HARNESS_CHECK([glass isMemberOfClass:UIView.class] && [glass.backgroundColor isEqual:SGRSolidGlassFill()]);
+        HARNESS_CHECK(!expected.gestureRecognizers.count);
+    } else {
+        HARNESS_CHECK([glass isKindOfClass:SGRGlassShape.class]);
+    }
+
+    // Even a Mac running with Reduce Transparency exercises the actual
+    // native ownership code. Reuse the probe so stale bindings fail on removal.
+    SGRGlassShape *shape = [glass isKindOfClass:SGRGlassShape.class] ? (id)glass : probe;
+    if (shape == probe) {
+        [host addSubview:probe];
+        backToolbarGlass(probe, find ? (UIControl *)host : nil);
+    }
+    UIView *actual = [shape _flexInteractionGestureView];
+    if (actual != expected)
+        HARNESS_FAIL(@"%@ glass %@ backed by %@, expected %@", name, shape, actual, expected);
+    if (shape == probe) [probe removeFromSuperview];
+}
+
 static void checkFindPills(void) {
     UIViewController *page = [_TtC35ListUXPlatform_FreeTierPlaylistImpl17FTPViewController new];
     UIView *root = [[UIView alloc] initWithFrame:CGRectMake(0,-72,390,303)];
@@ -195,6 +421,9 @@ static void checkFindPills(void) {
     NSUInteger fieldChildren = field.subviews.count;
     NSArray *fieldGestures = field.gestureRecognizers ?: @[];
     BOOL legacy = [NSUserDefaults.standardUserDefaults boolForKey:@"harness.below26"];
+    HARNESS_CHECK((SGGlassPaneKind() != SGPaneSystem) == legacy);
+    SGRGlassShape *probe = [[SGRGlassShape alloc] initWithEffect:nil];
+    probe.userInteractionEnabled = NO;
     for (UIControl *button in @[field, sort]) {
         __block NSUInteger fired = 0;
         [button addAction:[UIAction actionWithHandler:^(UIAction *action) { fired++; }]
@@ -219,21 +448,44 @@ static void checkFindPills(void) {
                 UIView *glass = host.subviews.firstObject;
                 HARNESS_CHECK(CGRectEqualToRect(glass.frame, box.bounds) && !glass.userInteractionEnabled);
                 UIView *expectedOwner = button == field ? host : sort;
-                if (legacy) {
-                    HARNESS_CHECK([glass isKindOfClass:SGLegacyGlassView.class] && expectedOwner.gestureRecognizers.count == 1);
-                    HARNESS_CHECK(!expectedOwner.gestureRecognizers.firstObject.cancelsTouchesInView);
-                } else {
-                    SEL owner = NSSelectorFromString(@"_flexInteractionGestureView");
-                    HARNESS_CHECK([glass respondsToSelector:owner]);
-                    HARNESS_CHECK(((UIView *(*)(id, SEL))objc_msgSend)(glass, owner) == expectedOwner);
-                }
+                checkPillOwner(button == field ? @"Find" : @"Sort", glass, expectedOwner, probe);
             }
             NSUInteger before = fired;
             [button sendActionsForControlEvents:UIControlEventTouchUpInside];
             HARNESS_CHECK(fired == before + 1);
         }
     }
-    NSLog(@"[harness] PASS %@ Find and Sort glass touch owners, flat toggle and single actions", legacy ? @"Legacy" : @"native");
+    // The pane's private subtree and an unrelated control must not steal Sort's
+    // touches, even while Spotify swaps a hidden button for a nested replacement.
+    UIView *glass = sortBox.subviews.firstObject;
+    UIView *paneContent = glass;
+    if ([glass isKindOfClass:SGLegacyGlassView.class]) paneContent = ((SGLegacyGlassView *)glass).contentView;
+    else if ([glass isKindOfClass:UIVisualEffectView.class]) paneContent = ((UIVisualEffectView *)glass).contentView;
+    UIControl *decoy = [UIControl new], *other = [UIControl new];
+    decoy.accessibilityIdentifier = sort.accessibilityIdentifier;
+    [paneContent addSubview:decoy];
+    other.accessibilityIdentifier = @"Components.Header.UI.Toolbar.Other";
+    [sortBox insertSubview:other aboveSubview:glass];
+    applyToolbar(root, nil);
+    checkPillOwner(@"Sort with decorative controls", glass, sort, probe);
+    UIView *wrapper = [[UIView alloc] initWithFrame:sortBox.bounds];
+    UIControl *replacement = [[UIControl alloc] initWithFrame:wrapper.bounds];
+    replacement.accessibilityIdentifier = sort.accessibilityIdentifier;
+    [wrapper addSubview:replacement];
+    [sortBox addSubview:wrapper];
+    sort.hidden = YES;
+    applyToolbar(root, nil);
+    checkPillOwner(@"Rebuilt Sort", glass, replacement, probe);
+    HARNESS_CHECK(!sort.gestureRecognizers.count && !decoy.gestureRecognizers.count && !other.gestureRecognizers.count);
+    wrapper.hidden = YES;
+    applyToolbar(root, nil);
+    HARNESS_CHECK(!replacement.gestureRecognizers.count);
+    checkPillOwner(@"Sort removed", glass, sortBox, probe);
+    sort.hidden = NO;
+    applyToolbar(root, nil);
+    checkPillOwner(@"Restored Sort", glass, sort, probe);
+    HARNESS_CHECK([(field.gestureRecognizers ?: @[]) isEqual:fieldGestures]);
+    NSLog(@"[harness] PASS %@ Find and Sort glass touch owners, flat toggle and single actions", glass.class);
 }
 
 @interface MockHeaderForegroundView : UIView @end
@@ -481,7 +733,10 @@ static void checkPlaylistCard(void) {
 }
 
 void checkPlaylistDetails(void) {
+    checkPlaylistEntry();
     checkFindPills();
+    checkPlaylistActions();
+    checkLikedHeader();
     if ([NSUserDefaults.standardUserDefaults boolForKey:@"harness.below26"]) return;
     checkPlaylistCard();
     SGRPlaylistHeaderInfo *info = [[SGRPlaylistHeaderInfo alloc] initWithFrame:CGRectZero];
@@ -513,6 +768,7 @@ void checkPlaylistDetails(void) {
 #else
 int main(int argc, char *argv[]) {
     @autoreleasepool {
+        checkPlaylistEntry();
         checkCollapsingCover();
         expect(@"name with facepile initial", creatorWith(@"D", @"Darkk"), @"Darkk");
         expect(@"one letter name", creatorWith(@"X", @"X"), @"X");

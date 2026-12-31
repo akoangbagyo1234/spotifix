@@ -2,9 +2,10 @@
 // the lines on black, the one being sung white and a little larger, the rest gray, scrolled to keep it
 // in the middle. Reports catch skips, seeks and pauses; only a playing timed sheet needs a clock.
 #import "Core/SGCore.h"
-#import "Shared/Lyrics/Lyrics.h"
+#import "Shared/Lyrics/KaraokeTiming.h"
 #import "Shared/LocalFiles/LocalLyrics.h"
 #import "Shared/Player/PlayerState.h"
+#import "Shared/Player/SGPlayerClock.h"
 #import "Shared/Player/SpeedPitch.h"
 #import "LocalLyrics.h"
 
@@ -303,24 +304,22 @@ static UILabel *label(UIFontTextStyle style, UIFontWeight weight, CGFloat size, 
         return;
     }
     if (!_timed || !_labels.count) return;
-    NSInteger ms = (NSInteger)((state.isPaused ? state.positionAsOfTimestamp : state.position) * 1000) - SGKaraokeDelayMs();
-    // Until another start or the lead's sung end, even overlapping voices keep the same lead.
+    NSInteger position = SGPlayerClockPositionMs(state);
+    if (position < 0) {
+        [self stopTimer];
+        return;
+    }
+    NSInteger ms = position - SGKaraokeDelayMs();
+    // A backing vocal can hold the lead over several starts. Wake only at a real handoff.
     if (ms < _intervalStartMs || ms >= _nextMs) {
-        _intervalStartMs = ms;
-        NSInteger current = SGKaraokeLeadLine(_lines, ms);
-        if (current != _current) [self light:current];
-        _nextMs = NSIntegerMax;
-        for (SGKaraokeLine *line in _lines) {
-            if (line.start > ms) _nextMs = MIN(_nextMs, line.start);
-        }
-        if (current >= 0 && current + 1 < (NSInteger)_lines.count) {
-            NSInteger end = SGKaraokeSungEnd(_lines[(NSUInteger)current]);
-            if (end > ms) _nextMs = MIN(_nextMs, end);
-        }
+        SGKaraokeLeadInterval lead = SGKaraokePublishedInterval(_lines, ms);
+        _intervalStartMs = lead.from;
+        _nextMs = lead.until;
+        if (lead.index != _current) [self light:lead.index];
     }
     [self centerCurrent];
-    double rate = state.playbackSpeed;
-    if (state.isPaused || !state.isPlaying || state.isLoading || _nextMs == NSIntegerMax || !(rate > 0)) {
+    double rate = SGPlayerClockRate(state);
+    if (!rate || _nextMs == NSIntegerMax) {
         [self stopTimer];
         return;
     }

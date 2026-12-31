@@ -9,13 +9,26 @@
 #import "Redesigned/Kit/SGRRestyle.h"
 #import "Redesigned/Kit/SGRAnimatedCovers.h"
 #import "Shared/Player/PlayerState.h"
+#import "Shared/Player/SGPlayerClock.h"
+#import "Shared/ShaderPort/SGShaderPort.h"
+#import "Shared/AnimatedArtwork/SGArtworkSources.h"
 #import "Core/SGPowerMode.h"
+#import "Core/SGVisualMode.h"
 #import "harness-wait.h"
 
 NSString *const SGPlayerTransitionEndedNotification = @"spotifyglass.playerTransitionEnded";
+NSNotificationName const SGSceneActivityDidChangeNotification = @"spotifyglass.sceneActivityDidChange";
 static UIApplicationState harnessAppState = UIApplicationStateActive;
 BOOL SGFlag(NSString *key, BOOL fallback) { return fallback; }
-SPTPlayerState *SGPlayerState(void) { return nil; }
+@interface FieldClock : NSObject
+@property(nonatomic) BOOL isPlaying, isPaused, isLoading, isBuffering;
+@property(nonatomic) double playbackSpeed;
+@property(nonatomic, readonly) SPTPlayerTrack *track;
+@end
+@implementation FieldClock
+@end
+static FieldClock *fieldClock;
+SPTPlayerState *SGPlayerState(void) { return (id)fieldClock; }
 static UIView *inkSource;
 static UIWindow *coveredWindow;
 static BOOL inkMoving, clipMoving, visualiserMoving;
@@ -27,15 +40,26 @@ static BOOL SGRPlayerLandscapeCovers(UIWindow *window) { return window && window
 static void resumeCoverAccent(void) {}
 BOOL SGRPlayerTrackHasNoClip(void);
 void SGRPlayerHoldField(void);
-static BOOL fieldHeld(BOOL withoutClip) { return NO; }
+static BOOL SGRPlayerMotionShowing(void) { return clipMoving; }
+static BOOL SGRPlayerVisualiserShowing(void) { return visualiserMoving; }
+static BOOL backdropShowing;
+static BOOL SGRPlayerBackdropShowing(void) { return backdropShowing; }
+static BOOL SGRPlayerNoClipHoldEnabled(void) { return NO; }
 #include "kinds.inc"
 static BOOL harnessOptimized;
 #define SGOptimizedModeActive() (harnessOptimized)
-static SGRPlayerBackgroundKind backgroundChoice = SGRPlayerBackgroundAnimated;
-static SGRPlayerBackgroundKind SGRPlayerBackground(void) { return backgroundChoice; }
+static SGVisualMode activeMode;
+static NSInteger backgroundChoice = SGRPlayerBackgroundAnimated, modeChoice = -1, oldMotion = -1;
+SGVisualMode SGCurrentVisualMode(void) { return activeMode; }
+NSInteger SGInt(NSString *key, NSInteger fallback) {
+    NSInteger value = [key isEqual:SGRKeyPlayerBackground] ? backgroundChoice :
+        [key isEqual:SGKeyModePlayerBackground] ? modeChoice :
+        [key isEqual:SGRKeyPlayerMotion] ? oldMotion : -1;
+    return value == -1 ? fallback : value;
+}
 static SGRPlayerBackgroundKind storedNoClip = SGRPlayerBackgroundColours;
 static BOOL stillOn, visualiserOn;
-static SGRPlayerBackgroundKind SGRPlayerArtworkBackground(void) { return backgroundChoice; }
+#define SGSetEnabled(key, enabled) (visualiserOn = (enabled))
 static SGRPlayerBackgroundKind SGRPlayerNoClipBackground(void) { return storedNoClip; }
 static BOOL SGRPlayerStillOn(void) { return stillOn; }
 static BOOL SGRPlayerAnimatedVisualiserOn(void) { return visualiserOn; }
@@ -48,16 +72,23 @@ static BOOL SGRPlayerAnimatedVisualiserOn(void) { return visualiserOn; }
 - (id)windowScene { return self; }
 @end
 static MotionScreen *screen;
-static BOOL inScreen;   // set once the hierarchy is built: UIKit's own addSubview: asks the real window
+static BOOL inScreen;
+static UIWindow *fixtureWindow(UIView *view) {
+    return view && inScreen ? (UIWindow *)screen : nil;
+}
+BOOL SGViewForegroundActive(UIView *view) {
+    return fixtureWindow(view) && harnessAppState == UIApplicationStateActive &&
+        screen.activationState == UISceneActivationStateForegroundActive;
+}
 // Each change of what the field draws (flows, fluid) is counted: one is a blur or palette read again.
-static int redraws;
+static int redraws, holdWrites;
 @interface SGRArtworkField : UIView
 @property (nonatomic) BOOL offscreen, motionHeld;
-@property (nonatomic) BOOL artworkMoving, backdropCovered;
+@property (nonatomic) BOOL artworkMoving, backdropCovered, covered;
 @property (nonatomic) BOOL flows, fluid, showsBackdrop;
 @end
 @implementation SGRArtworkField
-- (UIWindow *)window { return inScreen ? (UIWindow *)screen : nil; }
+- (void)setMotionHeld:(BOOL)held { holdWrites++; _motionHeld = held; }
 - (CGRect)convertRect:(CGRect)rect toView:(UIView *)view { return screen.bounds; }
 - (void)setFlows:(BOOL)flows {
     if (flows != _flows) redraws++;
@@ -73,20 +104,37 @@ static int redraws;
 
 #pragma mark - doubles for PlayerMotion.x
 
+NSNotificationName const SGShaderPortMotionChanged = @"SGShaderPortMotionChanged";
+static SGShaderPortCoverage coverage;
+SGShaderPortCoverage SGShaderPortFieldCoverage(UIView *view) { return view == sg_field ? coverage : SGShaderPortUncovered; }
+static void setCoverage(SGShaderPortCoverage next) {
+    coverage = next;
+    [NSNotificationCenter.defaultCenter postNotificationName:SGShaderPortMotionChanged object:sg_field];
+}
+
 #define SGLog(...) do {} while (0)
 static const CGFloat kSquareAspect = 1.05, kStillLeastPixels = 300;
 
 @interface SGRPlayerMotionView : UIView
 @property (nonatomic, strong) UIImage *stillImage;
+@property (nonatomic) BOOL inCover, canvas, stopped;
+@property (nonatomic, copy) void (^gaveUp)(NSString *);
 - (void)playFile:(NSURL *)file poster:(UIImage *)poster;
 - (void)showStill:(UIImage *)cover;
 - (void)handover;
+- (void)stop;
+- (void)appear:(BOOL)animated then:(dispatch_block_t)done;
+- (void)disappear:(dispatch_block_t)done;
+- (void)setBlurred:(BOOL)blurred animated:(BOOL)animated;
 @end
 @implementation SGRPlayerMotionView
-- (UIWindow *)window { return (UIWindow *)screen; }
 - (void)playFile:(NSURL *)file poster:(UIImage *)poster {}
 - (void)showStill:(UIImage *)cover { self.stillImage = cover; }
 - (void)handover {}
+- (void)stop { self.stopped = YES; }
+- (void)appear:(BOOL)animated then:(dispatch_block_t)done { done(); }
+- (void)disappear:(dispatch_block_t)done { done(); }
+- (void)setBlurred:(BOOL)blurred animated:(BOOL)animated {}
 @end
 
 // The track Spotify reports playing, and whether the follower walks it on a restart, as SGMotionFollower does.
@@ -111,11 +159,13 @@ static SGRPlayerMotionView *sg_motion, *sg_coverClip;
 static NSString *sg_track, *sg_shown, *sg_stillOf;
 static NSURL *sg_motionFile;
 static UIImage *sg_motionPoster;
+static BOOL sg_motionCanvas;
 static NSDictionary *sg_shownChoice;
 #define SGAlbumCoverChoice(uri, error) nil
 static NSUInteger sg_begun;
 static BOOL sg_inactive;
 static FollowerDouble *sg_follower;
+static void startFollower(void) { sg_follower = [FollowerDouble new]; }
 
 static int clears, rebuilds, posterReads;
 static BOOL lastClearAnimated;
@@ -126,12 +176,7 @@ static void forget(void) {
     sg_shown = sg_stillOf = nil;
     sg_motionFile = nil;
     sg_motionPoster = nil;
-}
-
-static void clear(BOOL animated) {
-    clears++;
-    lastClearAnimated = animated;
-    forget();
+    sg_motionCanvas = NO;
 }
 
 static NSString *sg_noClip, *sg_handoverTimedOut;
@@ -158,19 +203,21 @@ static void SGMotionPoster(NSURL *file, void (^done)(UIImage *poster)) {
     else done(tallPoster);
 }
 
-static void showInCover(NSString *track, NSURL *file, UIImage *poster) {
-    sg_coverClip = [SGRPlayerMotionView new];
-    sg_shown = track;
-    sg_motionFile = file;
-    sg_motionPoster = poster;
+// Production owns both transitions. Only the presentation work is simulated.
+static void clipFailed(NSString *track);
+static const NSTimeInterval SGRCrossfade = 0;
+static BOOL SGRPlayerPageOpen(void) { return NO; }
+static void SGRPlayerCoverRolesChanged(void) {}
+static void SGRPlayerLyricClipChanged(void) {}
+static UIView *coverList;
+static UIView *SGRPlayerCoverList(void) { return coverList; }
+static void SGRPlayerRefreshCoverSpin(void) {}
+static void attachCoverClip(void) {
+    HARNESS_CHECK(sg_coverClip.inCover && !sg_motion);
 }
-
-static void showBehind(NSString *track, NSString *name, void (^draw)(SGRPlayerMotionView *motion)) {
+static void layOut(void) {
+    HARNESS_CHECK(sg_motion && !sg_coverClip);
     rebuilds++;
-    forget();
-    sg_motion = [SGRPlayerMotionView new];
-    sg_shown = track;
-    draw(sg_motion);
 }
 
 #include "motion.inc"
@@ -316,17 +363,269 @@ static SGRPlayerMotionView *seat(void) {
     return sg_motion;
 }
 
+static void modeArtwork(void) {
+    seat();
+    forget();
+    for (activeMode = SGModeNormal; activeMode < SGModeCount; activeMode++) {
+        backgroundChoice = modeChoice = oldMotion = -1;
+        HARNESS_CHECK(SGRPlayerBackground() == SGRPlayerBackgroundAnimated && clipWanted());
+        oldMotion = 0;
+        HARNESS_CHECK(SGRPlayerBackground() == SGRPlayerBackgroundStill);
+        oldMotion = 1;
+        HARNESS_CHECK(SGRPlayerBackground() == SGRPlayerBackgroundColours);
+        for (backgroundChoice = SGRPlayerBackgroundStill; backgroundChoice <= SGRPlayerBackgroundPhoto; backgroundChoice++) {
+            HARNESS_CHECK(SGRPlayerBackground() == backgroundChoice);
+        }
+        backgroundChoice = SGRPlayerBackgroundFluid;
+        for (modeChoice = SGRPlayerBackgroundStill; modeChoice <= SGRPlayerBackgroundScene; modeChoice++) {
+            HARNESS_CHECK(SGRPlayerBackground() == (activeMode ? modeChoice : backgroundChoice));
+            HARNESS_CHECK(!SGRPlayerCoverHidden());
+        }
+        HARNESS_CHECK(SGRPlayerBackground() == backgroundChoice); // Invalid stored override.
+    }
+
+    activeMode = SGModeNightCity;
+    backgroundChoice = modeChoice = oldMotion = -1;
+    UIView *first = [[UIView alloc] initWithFrame:screen.bounds];
+    UIView *next = [[UIView alloc] initWithFrame:screen.bounds];
+    coverList = first;
+    holdPoster = YES;
+    show(kTrack, fileA);
+    HARNESS_CHECK(pendingPoster && !SGRPlayerCoverHidden() && !first.layer.mask);
+    holdPoster = NO;
+    pendingPoster(tallPoster);
+    pendingPoster = nil;
+    HARNESS_CHECK(sg_motion && SGRPlayerCoverHidden() && first.layer.mask && first.layer.mask.opacity == 0);
+    coverList = next;
+    setCoverShown(coverWanted(), NO);
+    HARNESS_CHECK(!first.layer.mask && next.layer.mask && next.layer.mask.opacity == 0);
+    CALayer *foreign = [CALayer layer];
+    next.layer.mask = foreign;
+    coverList = first;
+    setCoverShown(coverWanted(), NO);
+    HARNESS_CHECK(next.layer.mask == foreign && first.layer.mask && first.layer.mask.opacity == 0);
+
+    // A fully loaded wallpaper must release a previous Canvas mask and keep the underlying GPU field asleep.
+    modeChoice = SGRPlayerBackgroundScene;
+    backdropShowing = YES;
+    SGRPlayerBackgroundDidChange();
+    HARNESS_CHECK(!sg_motion && !sg_follower && !clipWanted() && !SGRPlayerCoverHidden() && !first.layer.mask);
+    HARNESS_CHECK(!sg_field.fluid && !sg_field.flows && !sg_field.showsBackdrop && sg_field.motionHeld);
+    sg_customVideo = screen;
+    HARNESS_CHECK(!SGRPlayerCoverHidden());
+    sg_customVideo = nil;
+    // A late response from a discarded Canvas lookup must not cover the sleeve either.
+    modeChoice = -1;
+    backdropShowing = NO;
+    SGRPlayerBackgroundDidChange();
+    SGRPlayerHoldField();
+    HARNESS_CHECK(sg_follower && clipWanted() && sg_field.fluid && !sg_field.motionHeld);
+    holdPoster = YES;
+    show(kTrack, fileB);
+    HARNESS_CHECK(pendingPoster && !first.layer.mask);
+    modeChoice = SGRPlayerBackgroundScene;
+    backdropShowing = YES;
+    SGRPlayerBackgroundDidChange();
+    holdPoster = NO;
+    pendingPoster(tallPoster);
+    pendingPoster = nil;
+    HARNESS_CHECK(!sg_motion && !SGRPlayerCoverHidden() && !first.layer.mask);
+    activeMode = SGModeNormal;
+    backdropShowing = NO;
+    backgroundChoice = SGRPlayerBackgroundAnimated;
+    SGRPlayerBackgroundDidChange();
+    HARNESS_CHECK(sg_follower && clipWanted());
+    modeChoice = -1;
+    coverList = nil;
+    puts("motion lifecycle: all modes inherit the player, wallpaper releases Canvas and reused pagers keep their covers");
+}
+
+static void canvasArtwork(void) {
+    seat();
+    forget();
+    harnessPlayingURI = kTrack;
+    sg_follower.walks = YES;
+    coverList = [[UIView alloc] initWithFrame:screen.bounds];
+    post(UIApplicationDidBecomeActiveNotification);
+    sg_follower.foundSource = SGArtworkCanvas;
+    motion_found(kTrack, fileA);
+    SGRPlayerMotionView *full = sg_motion;
+    HARNESS_CHECK(full.canvas && !sg_coverClip && SGRPlayerCoverHidden() && coverList.layer.mask);
+    int walks = sg_follower.restarts;
+    setCoverage(SGShaderPortFieldOnly);
+    HARNESS_CHECK(full.stopped && !sg_motion && !sg_coverClip && sg_field.covered);
+    HARNESS_CHECK(!coverList.layer.mask && !SGRPlayerCoverHidden() && alreadyShowing(kTrack, fileA));
+    setCoverage(SGShaderPortFieldOnly);
+    motion_found(kTrack, fileA);
+    HARNESS_CHECK(!sg_motion && !sg_coverClip && posterReads == 1 && sg_follower.restarts == walks);
+    setCoverage(SGShaderPortUncovered);
+    HARNESS_CHECK(sg_motion.canvas && !sg_coverClip && SGRPlayerCoverHidden() && coverList.layer.mask);
+    HARNESS_CHECK(posterReads == 1 && sg_follower.restarts == walks);
+
+    // Even a square Canvas uses the field. Capture its source before the
+    // asynchronous poster arrives, including a shader taking the field mid-read.
+    holdPoster = YES;
+    motion_found(kTrack, fileB);
+    setCoverage(SGShaderPortFieldOnly);
+    HARNESS_CHECK(pendingPoster);
+    sg_follower.foundSource = SGArtworkApple;
+    pendingPoster(imageOf(100, 100));
+    pendingPoster = nil;
+    holdPoster = NO;
+    HARNESS_CHECK(!sg_motion && !sg_coverClip && !coverList.layer.mask && alreadyShowing(kTrack, fileB));
+    setCoverage(SGShaderPortUncovered);
+    HARNESS_CHECK(sg_motion.canvas && !sg_coverClip && SGRPlayerCoverHidden() && coverList.layer.mask);
+
+    // A deferred Canvas must never move onto a new track or a selected cover.
+    setCoverage(SGShaderPortFieldOnly);
+    harnessPlayingURI = @"spotify:track:next";
+    HARNESS_CHECK(beginTrack(harnessPlayingURI) && !sg_motionFile && !sg_motionPoster);
+    setCoverage(SGShaderPortUncovered);
+    HARNESS_CHECK(!sg_motion && !sg_coverClip && !coverList.layer.mask);
+    holdPoster = YES;
+    motion_found(harnessPlayingURI, fileB);
+    HARNESS_CHECK(pendingPoster);
+    pendingPoster(imageOf(100, 100));
+    pendingPoster = nil;
+    holdPoster = NO;
+    HARNESS_CHECK(sg_coverClip.inCover && !sg_motion && !sg_motionCanvas && !coverList.layer.mask);
+    clear(NO);
+    sg_follower.walks = NO;
+    sg_follower.foundSource = nil;
+    coverList = nil;
+    harnessPlayingURI = nil;
+    puts("motion lifecycle: Canvas fills the player, defers to a chosen effect and releases on skip");
+}
+
+static void shaderArtwork(void) {
+    seat();
+    forget();
+    harnessPlayingURI = kTrack;
+    sg_follower.walks = YES;
+    coverList = [[UIView alloc] initWithFrame:screen.bounds];
+    post(UIApplicationDidBecomeActiveNotification);
+    sg_follower.foundSource = SGArtworkApple;
+    show(kTrack, fileA);
+    SGRPlayerMotionView *full = sg_motion;
+    HARNESS_CHECK(full && coverList.layer.mask && SGRPlayerCoverHidden());
+    int walks = sg_follower.restarts;
+    setCoverage(SGShaderPortFieldOnly);
+    SGRPlayerMotionView *album = sg_coverClip;
+    HARNESS_CHECK(full.stopped && !sg_motion && album.inCover && sg_field.covered);
+    HARNESS_CHECK(!coverList.layer.mask && !SGRPlayerCoverHidden() && alreadyShowing(kTrack, fileA));
+    setCoverage(SGShaderPortFieldOnly);
+    show(kTrack, fileA);
+    HARNESS_CHECK(sg_coverClip == album && posterReads == 1 && sg_follower.restarts == walks);
+    setCoverage(SGShaderPortUncovered);
+    HARNESS_CHECK(album.stopped && sg_motion && !sg_coverClip && SGRPlayerCoverHidden());
+    HARNESS_CHECK(coverList.layer.mask && posterReads == 1 && sg_follower.restarts == walks);
+
+    // A field change while the next poster is pending must use the current slot.
+    holdPoster = YES;
+    show(kTrack, fileB);
+    setCoverage(SGShaderPortFieldOnly);
+    HARNESS_CHECK(pendingPoster);
+    pendingPoster(tallPoster);
+    holdPoster = NO;
+    pendingPoster = nil;
+    HARNESS_CHECK(sg_coverClip.inCover && alreadyShowing(kTrack, fileB) && !coverList.layer.mask);
+    SGRPlayerMotionCoverReplaced(YES);
+    HARNESS_CHECK(!consumerVisible() && !sg_motion && !sg_coverClip && !sg_follower.lookup);
+    SGRPlayerMotionCoverReplaced(NO);
+    HARNESS_CHECK(sg_follower.lookup && !SGRPlayerCoverHidden());
+    show(kTrack, fileB);
+
+    // Full-screen fallback cannot draw behind Prism. Keep the real sleeve
+    // visible and respect the saved switch, including under Reduce Motion.
+    stillOn = YES;
+    SGRPlayerStillChanged();
+    harnessArtworkURI = kTrack;
+    harnessArtworkIdentity = @"shader-cover";
+    harnessArtwork = imageOf(600, 600);
+    harnessMotionAllowed = NO;
+    HARNESS_CHECK(!showStill() && !sg_motion && !sg_coverClip && !sg_follower.lookup);
+    HARNESS_CHECK(!SGRPlayerCoverHidden() && !coverList.layer.mask && sg_field.covered && stillOn);
+    setCoverage(SGShaderPortUncovered);
+    HARNESS_CHECK(sg_motion.stillImage == harnessArtwork && coverList.layer.mask && SGRPlayerCoverHidden());
+    setCoverage(SGShaderPortFieldOnly);
+    HARNESS_CHECK(!sg_motion && !SGRPlayerCoverHidden() && !coverList.layer.mask);
+    stillOn = NO;
+    SGRPlayerStillChanged();
+    HARNESS_CHECK(!sg_follower.lookup && !SGRPlayerCoverHidden());
+
+    CALayer *foreign = [CALayer layer];
+    coverList.layer.mask = foreign;
+    harnessMotionAllowed = YES;
+    setCoverage(SGShaderPortFieldAndCover);
+    HARNESS_CHECK(!consumerVisible() && !sg_follower.lookup && coverList.layer.mask == foreign);
+    coverList.layer.mask = nil;
+    setCoverage(SGShaderPortVideo);
+    show(kTrack, fileA);
+    HARNESS_CHECK(sg_motion && !sg_coverClip && SGRPlayerCoverHidden() && coverList.layer.mask);
+    setCoverage(SGShaderPortUncovered);
+    clear(NO);
+    HARNESS_CHECK(!coverList.layer.mask && !sg_field.covered);
+    coverList = nil;
+    sg_follower.walks = NO;
+    sg_follower.foundSource = nil;
+    harnessArtwork = nil;
+    harnessArtworkURI = harnessArtworkIdentity = harnessPlayingURI = nil;
+    puts("motion lifecycle: Prism leaves artwork visible, releases the full-screen sampler and restores the selected presentation");
+}
+
+static void playbackHolds(void) {
+    seat();
+    sg_motion = nil;
+    SGRPlayerHoldField();
+    HARNESS_CHECK(sg_field.fluid && !sg_field.motionHeld);
+    int paints = redraws, writes = holdWrites;
+    for (int i = 0; i < 120; i++) field_report(SGPlayerState());
+    HARNESS_CHECK(holdWrites == writes);
+    fieldClock.isBuffering = YES;
+    field_report(SGPlayerState());
+    HARNESS_CHECK(sg_field.motionHeld && holdWrites == writes + 1);
+    fieldClock.isLoading = YES;
+    fieldClock.isBuffering = NO;
+    field_report(SGPlayerState());
+    fieldClock.playbackSpeed = 0;
+    fieldClock.isLoading = NO;
+    field_report(SGPlayerState());
+    HARNESS_CHECK(sg_field.motionHeld && holdWrites == writes + 1);
+    fieldClock.playbackSpeed = 1;
+    field_report(SGPlayerState());
+    HARNESS_CHECK(!sg_field.motionHeld && holdWrites == writes + 2 && redraws == paints);
+    fieldClock.isBuffering = YES;
+    field_report(SGPlayerState());
+    clipMoving = YES;
+    fieldClock.isBuffering = NO;
+    field_report(SGPlayerState());
+    HARNESS_CHECK(sg_field.motionHeld);
+    clipMoving = NO;
+    SGRPlayerHoldField();
+    HARNESS_CHECK(!sg_field.motionHeld);
+    puts("motion lifecycle: report-only holds and resumes leave the palette and covering clip in place");
+}
+
 static void owningScene(void) {
     SGRPlayerMotionView *clip = seat();
     harnessPlayingURI = kTrack;
     sg_follower.walks = YES;
+    screen.activationState = UISceneActivationStateForegroundInactive;
+    HARNESS_CHECK(!consumerVisible() && !beginTrack(kTrack) && sg_motion == clip && !clip.stopped);
+    motion_found(kTrack, fileB);
+    HARNESS_CHECK(!posterReads && !clears);
     screen.activationState = UISceneActivationStateBackground;
     [NSNotificationCenter.defaultCenter postNotificationName:UISceneDidEnterBackgroundNotification object:screen];
     motion_found(kTrack, fileB);
     HARNESS_CHECK(!sg_follower.lookup && sg_motion == clip && !posterReads);
+    int walks = sg_follower.restarts;
+    [NSNotificationCenter.defaultCenter postNotificationName:SGSceneActivityDidChangeNotification object:screen];
+    HARNESS_CHECK(sg_follower.restarts == walks);
     screen.activationState = UISceneActivationStateForegroundActive;
-    [NSNotificationCenter.defaultCenter postNotificationName:UISceneDidActivateNotification object:screen];
-    HARNESS_CHECK(sg_follower.lookup && sg_motion == clip);
+    [NSNotificationCenter.defaultCenter postNotificationName:SGSceneActivityDidChangeNotification object:overlay];
+    HARNESS_CHECK(sg_follower.restarts == walks);
+    [NSNotificationCenter.defaultCenter postNotificationName:SGSceneActivityDidChangeNotification object:screen];
+    HARNESS_CHECK(sg_follower.lookup && sg_motion == clip && sg_follower.restarts == walks + 1);
     sg_follower.walks = NO;
     harnessPlayingURI = nil;
     puts("motion lifecycle: the owning scene suspends lookup without an app-wide background transition");
@@ -513,7 +812,7 @@ static void coveredInk(void) {
     sg_field.artworkMoving = NO;
     SGRPlayerHoldField();
     HARNESS_CHECK(!inkMoving);
-    coveredWindow = sg_field.window;
+    coveredWindow = fixtureWindow(sg_field);
     post(SGRPlayerVisibilityDidChangeNotification);
     HARNESS_CHECK(posts == 1 && !inkSource && sg_field.offscreen);
     post(UIApplicationWillResignActiveNotification);
@@ -539,11 +838,15 @@ static void closeEndedByCoordinator(void) {
 }
 
 static void coveredSkip(void) {
-    seat();
-    coveredWindow = sg_field.window;
+    SGRPlayerMotionView *outgoing = seat();
+    UIView *host = [UIView new];
+    [host addSubview:outgoing];
+    HARNESS_CHECK(outgoing.superview == host && !outgoing.window && !sg_field.window);
+    coveredWindow = fixtureWindow(sg_field);
     post(SGRPlayerVisibilityDidChangeNotification);
     harnessPlayingURI = @"spotify:track:covered-skip";
     HARNESS_CHECK(!beginTrack(harnessPlayingURI));
+    HARNESS_CHECK(outgoing.stopped && !outgoing.superview && !host.subviews.count);
     sg_follower.walks = YES;
     coveredWindow = nil;
     int before = sg_follower.restarts;
@@ -649,14 +952,25 @@ static void squareClipStillPreference(void) {
     stillOn = NO;
     show(kTrack, fileA);
     HARNESS_CHECK(sg_coverClip != nil && !sg_motion && [sg_motionFile isEqual:fileA] && alreadyShowing(kTrack, fileA));
+    SGRPlayerMotionView *square = sg_coverClip;
+    HARNESS_CHECK(square.inCover && !square.stopped && !SGRPlayerCoverHidden());
     stillOn = YES;
     HARNESS_CHECK(!alreadyShowing(kTrack, fileA));
     show(kTrack, fileA);
     HARNESS_CHECK(sg_motion != nil && !sg_coverClip && [sg_motionFile isEqual:fileA] && alreadyShowing(kTrack, fileA));
+    SGRPlayerMotionView *full = sg_motion;
+    HARNESS_CHECK(square.stopped && !full.stopped && SGRPlayerCoverHidden());
     stillOn = NO;
     HARNESS_CHECK(!alreadyShowing(kTrack, fileA));
     show(kTrack, fileA);
     HARNESS_CHECK(sg_coverClip != nil && !sg_motion && [sg_motionFile isEqual:fileA] && alreadyShowing(kTrack, fileA));
+    HARNESS_CHECK(full.stopped && sg_coverClip != square && !sg_coverClip.stopped && !SGRPlayerCoverHidden());
+    // A delayed failure from either retired view must leave the current copy of the same clip alone.
+    SGRPlayerMotionView *current = sg_coverClip;
+    HARNESS_CHECK(square.gaveUp && full.gaveUp);
+    square.gaveUp(@"late square failure");
+    full.gaveUp(@"late full-screen failure");
+    HARNESS_CHECK(sg_coverClip == current && !current.stopped && alreadyShowing(kTrack, fileA));
     tallPoster = savedPoster;
     show(kTrack, fileB);
     HARNESS_CHECK(sg_motion != nil && !sg_coverClip && alreadyShowing(kTrack, fileB));
@@ -941,6 +1255,9 @@ int main(void) { @autoreleasepool {
     [overlay addSubview:field];
     inScreen = YES;
     sg_field = field;
+    fieldClock = [FieldClock new];
+    fieldClock.isPlaying = YES;
+    fieldClock.playbackSpeed = 1;
     fieldController = [FixtureFieldController new];
     sg_follower = [FollowerDouble new];
     tallPoster = imageOf(90, 160);
@@ -951,6 +1268,10 @@ int main(void) { @autoreleasepool {
     field_observe();
     motion_observe();
 
+    modeArtwork();
+    canvasArtwork();
+    shaderArtwork();
+    playbackHolds();
     coveredInk();
     coveredSkip();
     owningScene();

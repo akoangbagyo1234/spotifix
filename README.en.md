@@ -264,7 +264,7 @@ On a Mac, `make install` re-signs the app with the explicit App ID in your provi
 
 ## WireGuard and proxy
 
-Spotifix 1.5.2 excludes the app-local WireGuard and proxy module. If you enabled it in an older build, its routing rules no longer apply after the update.
+Since 1.5.2, Spotifix has excluded the app-local WireGuard and proxy module. If you enabled it in an older build, its routing rules no longer apply after the update.
 
 ## Pixie native downloads (experimental)
 

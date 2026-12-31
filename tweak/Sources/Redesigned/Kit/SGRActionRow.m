@@ -7,17 +7,18 @@
 #import "Core/SGCore.h"
 #import "SGRActionRow.h"
 #import "SGRGlass.h"
+#import "SGRPlaybackGlass.h"
 #import "SGRRestyle.h"
 #import "SGRTokens.h"
 #import "SGRAccent.h"
 #import "SGRDownload.h"
 #import "SGRHeaderInfo.h"
 #import "SGRHeaderLayout.h"
+#import "Shared/AppBackground/SGBackgroundContrast.h"
 #import "SGRPalette.h"
 #import "Redesigned/Theme/SGRTheme.h"
 #import "Redesigned/Player/Player.h"
 #import "Shared/AlbumQueue/AlbumQueue.h"
-#import "Shared/AppBackground/SGBackgroundContrast.h"
 
 // The capsule: the glyph is Spotify's own 48pt canvas with the triangle small in the middle of it, so the
 // lead is short and the gap to the word comes out of the canvas itself.
@@ -133,7 +134,8 @@ static void refreshAfterTap(dispatch_block_t refresh) {
 // `drawn` nil: the caller dims what it draws itself, from enabledAlpha.
 static void takeEnabled(UIControl *mirror, UIView *source, NSArray<UIView *> *drawn) {
     BOOL enabled = SGRSourceEnabled(source);
-    if (!(mirror.accessibilityTraits & UIAccessibilityTraitNotEnabled) == enabled) return;
+    BOOL wasEnabled = (mirror.accessibilityTraits & UIAccessibilityTraitNotEnabled) == 0;
+    if (wasEnabled == enabled) return;
     mirror.accessibilityTraits = enabled ? UIAccessibilityTraitButton : UIAccessibilityTraitButton | UIAccessibilityTraitNotEnabled;
     for (UIView *view in drawn) view.alpha = enabledAlpha(mirror);
 }
@@ -157,9 +159,9 @@ static UIColor *playColor(NSInteger rgb) {
     UIImage *_takenGlyph;
     BOOL _usesSymbol, _showsPause;
     CGFloat _symbolPoints;
-    UIColor *_modeInk, *_whiteFillInk;
-    NSArray *_modeColors;
+    UIColor *_whiteFillInk;
     NSInteger _whiteFillKey;
+    UIColor *_opaqueGlassFill;
     // The cut-out's mask (cutOut), and what it was last drawn from: a pass that changes none of these draws nothing.
     CALayer *_cutMask;
     CGSize _cutSize;
@@ -218,44 +220,23 @@ static UIColor *playColor(NSInteger rgb) {
     return _fitWidth;
 }
 
-// The wide word reaches into highlights and bevels outside the player's central glyph.
-// Keep the mode's ink, bringing only stops that would wash out the word into range.
-- (void)sgr_adjustPlate {
-    // Leave room for sRGB interpolation between stops, especially Tokyo Stereo's orange and steel.
-    CGFloat y = SGLuminanceRGB(playRGB(_modeInk)), ratio = SGRIncreaseContrast() ? 7.3 : 4.8;
-    BOOL lighter = y + .05 < sqrt(1.05 * .05);
-    CGFloat limit = (y + .05) * (lighter ? ratio : 1 / ratio) - .05;
-    NSMutableArray *colors = [NSMutableArray arrayWithCapacity:_modeColors.count];
-    for (id stop in _modeColors) {
-        NSInteger rgb = playRGB([UIColor colorWithCGColor:(__bridge CGColorRef)stop]);
-        [colors addObject:(id)playColor(SGConstrainRGB(rgb, lighter, limit)).CGColor];
-    }
-    [CATransaction begin];
-    [CATransaction setDisableActions:YES];
-    _modePlate.colors = colors;
-    [CATransaction commit];
-}
-
-- (void)installModePlate:(CAGradientLayer *)plate ink:(UIColor *)ink {
-    _modePlate = plate;
-    _modeInk = ink;
-    _modeColors = plate.colors;
-    [self sgr_adjustPlate];
-    [self setNeedsLayout];
-}
-
-- (BOOL)sgr_usesPlate {
-    return _modePlate && self.fillColor && !self.cutOut && !self.wordOnly && !self.systemGlyph;
+- (void)sgr_refreshPlaylistGlass {
+    UIView *pane = objc_getAssociatedObject(self, &kCapsuleGlassKey);
+    if (!pane) return;
+    BOOL solid = SGRReduceTransparency() || SGRIncreaseContrast() ||
+        self.traitCollection.accessibilityContrast == UIAccessibilityContrastHigh;
+    if (solid && !_opaqueGlassFill) _opaqueGlassFill = [self.glassFill colorWithAlphaComponent:1];
+    SGRFillPlaylistPlay(pane, solid ? _opaqueGlassFill : self.glassFill);
 }
 
 - (void)refreshInk {
+    if (self.glassFill) [self sgr_refreshPlaylistGlass];
     UIColor *content = self.contentColor ?: SGRThemeForPage(@"detail").accent ?: SGRAccent();
-    if ([self sgr_usesPlate]) content = _modeInk;
-    else if (!self.cutOut && [self.fillColor isEqual:UIColor.whiteColor]) {
+    if (!self.cutOut && [self.fillColor isEqual:UIColor.whiteColor]) {
         // A live accent can change RGB without changing object identity. Cache the
         // resolved value, since the same button is fed on every scroll step.
         NSInteger rgb = playRGB(content);
-        BOOL increased = SGRIncreaseContrast();
+        BOOL increased = SGRIncreaseContrast() || self.traitCollection.accessibilityContrast == UIAccessibilityContrastHigh;
         NSInteger key = rgb | (increased << 24);
         if (!_whiteFillInk || _whiteFillKey != key) {
             _whiteFillKey = key;
@@ -271,23 +252,16 @@ static UIColor *playColor(NSInteger rgb) {
 - (void)layoutSubviews {
     [super layoutSubviews];
     CGRect bounds = self.bounds;
-    BOOL usePlate = [self sgr_usesPlate];
-    if (usePlate) {
-        [CATransaction begin];
-        [CATransaction setDisableActions:YES];
-        if (!_modePlate.superlayer) [self.layer insertSublayer:_modePlate atIndex:0];
-        _modePlate.frame = bounds;
-        [CATransaction commit];
-    } else if (_modePlate.superlayer) [_modePlate removeFromSuperlayer];
-    [self refreshInk];
     if (self.fillColor) {
-        UIColor *fill = usePlate ? UIColor.clearColor : self.fillColor;
-        if (![self.backgroundColor isEqual:fill]) self.backgroundColor = fill;
-        self.layer.cornerRadius = usePlate ? _modePlate.cornerRadius : bounds.size.height / 2;
+        if (![self.backgroundColor isEqual:self.fillColor]) self.backgroundColor = self.fillColor;
+        self.layer.cornerRadius = bounds.size.height / 2;
         self.layer.cornerCurve = kCACornerCurveContinuous;
+    } else if (self.glassFill) {
+        SGRPlaybackGlassInside(self, &kCapsuleGlassKey, bounds.size);
     } else {
         SGRGlassCapsuleInside(self, &kCapsuleGlassKey, bounds.size, YES);
     }
+    [self refreshInk];
     CGFloat glyph = kGlyphSide;
     if (_usesSymbol) {
         // Draw at native size so the mask and UIImageView use the same symbol rasterization.
@@ -351,7 +325,7 @@ static UIColor *playColor(NSInteger rgb) {
     [super traitCollectionDidChange:previous];
     if (_cutMask && previous.displayScale != self.traitCollection.displayScale) [self setNeedsLayout];
     if (previous.accessibilityContrast != self.traitCollection.accessibilityContrast) {
-        if (_modePlate) [self sgr_adjustPlate];
+        if (self.glassFill) [self setNeedsLayout];
         [self refreshInk];
     }
 }
@@ -755,8 +729,10 @@ static BOOL mirrorSceneBackgrounded(UIView *view) {
         glass.hidden = YES;
         if (pending) return;
     } else {
+        CGSize size = CGSizeMake(side + reach, side);
         UIView *glass = self.muted ? SGRGlassMutedInside(self, &kMirrorGlassKey, CGSizeMake(side, side))
-                                    : SGRGlassCapsuleInside(self, &kMirrorGlassKey, CGSizeMake(side + reach, side), NO);
+            : self.playlistGlass ? SGRPlaybackGlassInside(self, &kMirrorGlassKey, size)
+                                 : SGRGlassCapsuleInside(self, &kMirrorGlassKey, size, NO);
         if (!CGPointEqualToPoint(glass.center, middle)) glass.center = middle;
     }
     // By bounds and center, not frame: a press scales the glyph itself while the button is paired.
@@ -889,7 +865,7 @@ static BOOL mirrorSceneBackgrounded(UIView *view) {
     }
     if (self.readState) [self refreshSymbolTint];
     else {
-        UIColor *color = tint ?: (on ? SGRAccent() : SGRPrimary());
+        UIColor *color = tint ?: (on ? self.onGlyphColor ?: SGRAccent() : self.glyphColor ?: SGRPrimary());
         if (![_glyph.tintColor isEqual:color]) _glyph.tintColor = color;
         NSString *word = source.accessibilityLabel ?: wordIn(source);
         if (word && ![self.accessibilityLabel isEqualToString:word]) self.accessibilityLabel = word;

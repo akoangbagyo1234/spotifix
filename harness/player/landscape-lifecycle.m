@@ -1,6 +1,7 @@
 #import "landscape-lifecycle.h"
 #import "../harness-fail.h"
 #import "../harness-wait.h"
+#import "Core/SGViewTree.h"
 #import "Redesigned/Player/Player.h"
 #import "Redesigned/Kit/SGRKit.h"
 #import "Shared/Player/PlayerEvents.h"
@@ -80,6 +81,13 @@ static void checkBackground(SGRLandscapeLyricsController *screen) {
     SGRArtworkField *field = [screen valueForKey:@"_field"];
     background(SGRPlayerBackgroundFluid);
     HARNESS_CHECK(field.fluid && !field.flows && !field.motionHeld);
+    // Reports still own field motion when the progress bar is switched off.
+    [SGPlayerState() setValue:@YES forKey:@"isBuffering"];
+    [screen playerStateDidReport:SGPlayerState()];
+    HARNESS_CHECK(field.motionHeld && ![screen valueForKey:@"_progressTimer"]);
+    [SGPlayerState() setValue:@NO forKey:@"isBuffering"];
+    [screen playerStateDidReport:SGPlayerState()];
+    HARNESS_CHECK(!field.motionHeld && ![screen valueForKey:@"_progressTimer"]);
     background(SGRPlayerBackgroundStill);
     HARNESS_CHECK(!field.fluid && !field.flows);
     background(SGRPlayerBackgroundColours);
@@ -142,6 +150,47 @@ static void checkDetails(UIWindowScene *scene) {
     HARNESS_CHECK(stage.alpha && stage.superview && !SGRPlayerLyricsOpen());
     NSTimer *wall = [screen valueForKey:@"_clockTimer"], *tick = [screen valueForKey:@"_progressTimer"];
     HARNESS_CHECK(!clock.hidden && clock.text.length && wall.valid && tick.valid && !progress.hidden && progress.value == 30);
+    // UISlider owns its track and thumb. Its Float value can round on the
+    // trip through the normalized range. Every 1 ms step must still advance
+    // and stay within a tenth of that step in both layout directions.
+    HARNESS_CHECK(![progress thumbImageForState:UIControlStateNormal] && !progress.layer.mask);
+    HARNESS_CHECK(CGColorGetAlpha(progress.minimumTrackTintColor.CGColor) > 0);
+    HARNESS_CHECK(CGColorGetAlpha(progress.maximumTrackTintColor.CGColor) > 0);
+    SPTPlayerState *report = SGPlayerState();
+    HARNESS_CHECK(progress.maximumValue == 180);
+    double previous = -1;
+    for (NSUInteger i = 0; i < 120; ++i) {
+        if (i == 60) progress.semanticContentAttribute = UISemanticContentAttributeForceRightToLeft;
+        double position = 30 + i * 0.001;
+        [report setValue:@(position) forKey:@"position"];
+        [screen playerStateDidReport:report];
+        double actual = progress.value;
+        if (!(actual > previous && fabs(actual - position) < .0001))
+            HARNESS_FAIL(@"landscape step %lu, expected %.6f, got %.9f after %.9f",
+                         (unsigned long)i, position, actual, previous);
+        previous = actual;
+    }
+    progress.semanticContentAttribute = UISemanticContentAttributeUnspecified;
+    [report setValue:@30 forKey:@"position"];
+    [screen playerStateDidReport:report];
+    SGRArtworkField *field = [screen valueForKey:@"_field"];
+    for (NSString *key in @[@"isBuffering", @"isLoading", @"playbackSpeed"]) {
+        BOOL speed = [key isEqual:@"playbackSpeed"];
+        [report setValue:speed ? @0 : @YES forKey:key];
+        [screen playerStateDidReport:report];
+        HARNESS_CHECK(field.motionHeld && !tick.valid && ![screen valueForKey:@"_progressTimer"]);
+        HARNESS_CHECK(app.idleTimerDisabled && wall.valid);
+        [report setValue:@45 forKey:@"position"];
+        [screen playerStateDidReport:report];
+        HARNESS_CHECK(progress.value == 45 && ![screen valueForKey:@"_progressTimer"]);
+        [report setValue:speed ? @2 : @NO forKey:key];
+        [screen playerStateDidReport:report];
+        tick = [screen valueForKey:@"_progressTimer"];
+        HARNESS_CHECK(!field.motionHeld && tick.valid);
+        [report setValue:@30 forKey:@"position"];
+        [screen playerStateDidReport:report];
+        HARNESS_CHECK(progress.value == 30 && tick == [screen valueForKey:@"_progressTimer"]);
+    }
     clock.text = nil;
     [wall fire];
     HARNESS_CHECK(clock.text.length);
@@ -152,7 +201,13 @@ static void checkDetails(UIWindowScene *scene) {
     [progress sendActionsForControlEvents:UIControlEventTouchDown];
     progress.value = 90;
     [progress sendActionsForControlEvents:UIControlEventValueChanged];
+    [report setValue:@YES forKey:@"isBuffering"];
+    [screen playerStateDidReport:report];
+    HARNESS_CHECK(field.motionHeld && !tick.valid && progress.value == 90);
+    [report setValue:@NO forKey:@"isBuffering"];
     [screen playerStateDidReport:SGPlayerState()];
+    tick = [screen valueForKey:@"_progressTimer"];
+    HARNESS_CHECK(!field.motionHeld && tick.valid);
     [tick fire];
     HARNESS_CHECK(progress.value == 90 && landscapeSeek == -1 && [elapsed.text isEqual:@"1:30"]);
     [progress sendActionsForControlEvents:UIControlEventTouchUpInside];
@@ -183,11 +238,19 @@ static void checkDetails(UIWindowScene *scene) {
     UIView *shield = [screen valueForKey:@"_shield"], *controls = [screen valueForKey:@"_controls"];
     [screen rest];
     HARNESS_CHECK(shield.superview && !controls.alpha && !tick.valid);
+    float hiddenValue = progress.value;
+    [SGPlayerState() setValue:@74 forKey:@"position"];
+    [screen playerStateDidReport:SGPlayerState()];
+    HARNESS_CHECK(progress.value == hiddenValue);
     [screen wake];
+    HARNESS_CHECK(progress.value == 74);
     HARNESS_CHECK(!shield.superview && controls.alpha && ![screen valueForKey:@"_rest"]);
     tick = [screen valueForKey:@"_progressTimer"];
     SGTitleHarnessState(@"spotify:track:A", @"Song", @"Artist", YES);
     HARNESS_CHECK(!app.idleTimerDisabled && !tick.valid && progress.value == 30);
+    [SGPlayerState() setValue:@67 forKey:@"positionAsOfTimestamp"];
+    [screen playerStateDidReport:SGPlayerState()];
+    HARNESS_CHECK(progress.value == 67 && ![screen valueForKey:@"_progressTimer"]);
     SGTitleHarnessState(@"spotify:track:A", @"Song", @"Artist", NO);
     HARNESS_CHECK(app.idleTimerDisabled);
     for (NSString *name in @[UIApplicationWillResignActiveNotification, UIApplicationDidEnterBackgroundNotification,
@@ -251,6 +314,40 @@ static void finishDismissal(TestPlayer *player, BOOL cancelled) {
     player.dismissal = nil;
 }
 
+static void checkManualClose(UIWindow *window, TestPlayer *player, dispatch_block_t reopened) {
+    UIWindowScene *scene = window.windowScene;
+    LandscapeDevice *device = LandscapeDevice.currentDevice;
+    startDismissal(player);
+    HARNESS_CHECK(subscriptions == 1);
+    finishDismissal(player, YES);
+    dispatch_async(dispatch_get_main_queue(), ^{
+        post(UIDeviceOrientationDidChangeNotification);
+        HARNESS_CHECK(!landscape(scene) && subscriptions == 2);
+        [player viewWillDisappear:NO];
+        window.rootViewController = nil;
+        [player viewDidDisappear:NO];
+        HARNESS_CHECK(subscriptions == 1);
+        post(UIApplicationWillResignActiveNotification);
+        HARNESS_CHECK(subscriptions == 1);
+        // No portrait notification reaches the dismissed player.
+        device.orientation = UIDeviceOrientationPortrait;
+        device.orientation = UIDeviceOrientationLandscapeLeft;
+        post(UIApplicationDidBecomeActiveNotification);
+        post(UIDeviceOrientationDidChangeNotification);
+        [NSNotificationCenter.defaultCenter postNotificationName:UISceneDidActivateNotification object:scene];
+        HARNESS_CHECK(!landscape(scene) && subscriptions == 1);
+        window.rootViewController = player;
+        [player viewDidLayoutSubviews];
+        HARNESS_CHECK(subscriptions == 2);
+        post(SGPlayerTransitionEndedNotification);
+        dispatch_async(dispatch_get_main_queue(), ^{
+            HARNESS_CHECK(landscape(scene));
+            puts("PASS manual close survives cancellation and expires on actual dismissal, even without a portrait event");
+            reopened();
+        });
+    });
+}
+
 static void checkReplacement(UIWindow *window, TestPlayer *player) {
     UIWindowScene *scene = window.windowScene;
     [player viewDidLayoutSubviews];
@@ -292,13 +389,14 @@ static void checkDismissal(UIWindow *window, TestPlayer *player) {
     LandscapeDevice *device = LandscapeDevice.currentDevice;
     settings(NO, YES);
     startDismissal(player);
+    HARNESS_CHECK(subscriptions == 1);
     device.orientation = UIDeviceOrientationLandscapeLeft;
     post(UIDeviceOrientationDidChangeNotification);
     HARNESS_CHECK(!landscape(scene));
     finishDismissal(player, YES);
     HARNESS_CHECK(!landscape(scene));
     dispatch_async(dispatch_get_main_queue(), ^{
-        HARNESS_CHECK(landscape(scene));
+        HARNESS_CHECK(landscape(scene) && subscriptions == 2);
         SGRPlayerShowLandscape(NO);
         landscapeTransitioning = YES;
         startDismissal(player);
@@ -374,6 +472,48 @@ static void checkGeometry(UIWindow *window, TestPlayer *player) {
     });
 }
 
+// The phone is sideways when the app returns, before the player scene is ready.
+static void checkSceneOrientation(UIWindowScene *scene) {
+    NSNotificationCenter *center = NSNotificationCenter.defaultCenter;
+    LandscapeDevice *device = LandscapeDevice.currentDevice;
+    Method state = class_getInstanceMethod(scene.class, @selector(activationState));
+    IMP inactive = imp_implementationWithBlock(^UISceneActivationState(id s) {
+        return UISceneActivationStateForegroundInactive;
+    });
+    IMP actual = method_setImplementation(state, inactive);
+    post(UIApplicationDidBecomeActiveNotification);
+    HARNESS_CHECK(subscriptions == 1 && !landscape(scene));
+    method_setImplementation(state, actual);
+    imp_removeBlock(inactive);
+    [center postNotificationName:SGSceneActivityDidChangeNotification object:[NSObject new]];
+    HARNESS_CHECK(subscriptions == 1 && !landscape(scene));
+    [center postNotificationName:UISceneDidActivateNotification object:scene];
+    UIWindow *shown = landscape(scene);
+    HARNESS_CHECK(subscriptions == 2 && shown);
+
+    // A different client still generates device events. Deactivation must
+    // hold the overlay in place even before activationState catches up.
+    [center postNotificationName:UISceneWillDeactivateNotification object:scene];
+    device.orientation = UIDeviceOrientationPortrait;
+    post(UIDeviceOrientationDidChangeNotification);
+    HARNESS_CHECK(subscriptions == 1 && landscape(scene) == shown);
+    [center postNotificationName:UISceneDidEnterBackgroundNotification object:scene];
+    post(UIApplicationWillResignActiveNotification);
+    [center postNotificationName:UISceneDidActivateNotification object:scene];
+    HARNESS_CHECK(subscriptions == 1 && landscape(scene) == shown);
+    post(UIApplicationDidBecomeActiveNotification);
+    HARNESS_CHECK(subscriptions == 2 && !landscape(scene));
+
+    [center postNotificationName:UISceneWillDeactivateNotification object:scene];
+    device.orientation = UIDeviceOrientationLandscapeRight;
+    post(UIApplicationWillResignActiveNotification);
+    post(UIApplicationDidBecomeActiveNotification);
+    HARNESS_CHECK(subscriptions == 1 && !landscape(scene));
+    [center postNotificationName:UISceneDidActivateNotification object:scene];
+    HARNESS_CHECK(subscriptions == 2 && landscape(scene));
+    puts("PASS rotation waits for both the app and the owning scene in either activation order");
+}
+
 void checkLandscapeLifecycle(UIWindowScene *scene) {
     static UIWindow *window;
     if (window) return;
@@ -420,15 +560,7 @@ void checkLandscapeLifecycle(UIWindowScene *scene) {
     settings(NO, YES);
     post(UIDeviceOrientationDidChangeNotification);
     HARNESS_CHECK(subscriptions == 1 && !landscape(scene));
-    Method state = class_getInstanceMethod(scene.class, @selector(activationState));
-    IMP actual = method_setImplementation(state, imp_implementationWithBlock(^UISceneActivationState(id s) {
-        return UISceneActivationStateForegroundInactive;
-    }));
-    post(UIApplicationDidBecomeActiveNotification);
-    HARNESS_CHECK(subscriptions == 2 && !landscape(scene));
-    method_setImplementation(state, actual);
-    post(UIApplicationWillResignActiveNotification);
-    post(UIApplicationDidBecomeActiveNotification);
+    checkSceneOrientation(scene);
     UIWindow *shown = landscape(scene);
     options(YES);
     [shown.rootViewController viewDidAppear:NO];
@@ -436,20 +568,7 @@ void checkLandscapeLifecycle(UIWindowScene *scene) {
     HARNESS_CHECK(shown && [shown.rootViewController accessibilityPerformEscape]);
     post(UIDeviceOrientationDidChangeNotification);
     HARNESS_CHECK(!landscape(scene) && !UIApplication.sharedApplication.idleTimerDisabled);
-    [player viewWillDisappear:NO];
-    window.rootViewController = nil;
-    post(UIApplicationWillResignActiveNotification);
-    HARNESS_CHECK(subscriptions == 1);
-    device.orientation = UIDeviceOrientationPortrait;
-    post(UIApplicationDidBecomeActiveNotification);
-    device.orientation = UIDeviceOrientationLandscapeLeft;
-    post(UIDeviceOrientationDidChangeNotification);
-    HARNESS_CHECK(!landscape(scene));
-    window.rootViewController = player;
-    [player viewDidLayoutSubviews];
-    post(SGPlayerTransitionEndedNotification);
-    dispatch_async(dispatch_get_main_queue(), ^{
-        HARNESS_CHECK(landscape(scene));
+    checkManualClose(window, player, ^{
         settings(NO, NO);
         HARNESS_CHECK(subscriptions == 1 && !landscape(scene));
         SGRPlayerShowLandscape(YES);

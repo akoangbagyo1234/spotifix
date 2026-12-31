@@ -5,6 +5,7 @@
 #import "Redesigned/Kit/SGRKit.h"
 #import "Home.h"
 #import "harness-fail.h"
+#import "harness-wait.h"
 
 BOOL SGRedesignedUI(void) { return YES; }
 BOOL SGRedesignAvailable(void) { return NO; }
@@ -116,6 +117,25 @@ static Class fixtureClass(NSString *name) {
 
 #define NSClassFromString(name) fixtureClass(name)
 #include "HomeSections.gen.m"
+
+@interface ShelfObjectGetter : NSObject
+@property (nonatomic, strong) id fixtureGeneration;
+@end
+@implementation ShelfObjectGetter @end
+@interface ShelfScalarGetter : NSObject @end
+@implementation ShelfScalarGetter
+- (NSInteger)fixtureGeneration { HARNESS_FAIL(@"called scalar getter as an object"); }
+@end
+
+static void checkGetterBinding(void) {
+    ShelfObjectGetter *valid = [ShelfObjectGetter new];
+    valid.fixtureGeneration = @1;
+    HARNESS_CHECK([sendIfAnswered(valid, @"fixtureGeneration") isEqual:@1]);
+    valid.fixtureGeneration = @2;
+    HARNESS_CHECK([sendIfAnswered(valid, @"fixtureGeneration") isEqual:@2]);
+    HARNESS_CHECK(!sendIfAnswered([ShelfScalarGetter new], @"fixtureGeneration"));
+    HARNESS_CHECK(!sendIfAnswered([NSObject new], @"fixtureGeneration"));
+}
 #undef NSClassFromString
 
 @interface Fixture_Home_HeadingElementKit : UIView @end
@@ -402,6 +422,7 @@ static void waitUntil(BOOL (^condition)(void), NSString *event) {
         HARNESS_CHECK([list cellForItemAtIndexPath:path] == cell);
     }
     waitUntil(^BOOL{ return stateForList(list).link != nil; }, @"armed drain");
+    waitUntil(^BOOL{ return stateForList(list).link.preferredFrameRateRange.maximum == 15; }, @"lower polling rate during a held update");
     observedWake = stateForList(list).link;
     Method invalidate = class_getInstanceMethod(object_getClass(observedWake), @selector(invalidate));
     originalInvalidate = method_setImplementation(invalidate, (IMP)observeInvalidate);
@@ -498,7 +519,15 @@ static void waitUntil(BOOL (^condition)(void), NSString *event) {
     dispatch_block_t completion = ^{
         HARNESS_CHECK(NSThread.isMainThread);
         // Deferred refits can need a display tick and main-queue work after this completion returns.
-        if (self.phase == 2)
+        if (self.phase == 4) {
+            // A committed zero-height snapshot can still have outgoing cells
+            // until UIKit drains the display transaction on the next frame.
+            HarnessWhen(@"retire the previous shelves after the final collapse", ^BOOL{
+                [self.list layoutIfNeeded];
+                return !self.list.hasUncommittedUpdates && self.list.visibleCells.count == 0 &&
+                    self.list.collectionViewLayout.collectionViewContentSize.height == 0;
+            }, ^{ [self settle:0]; });
+        } else if (self.phase == 2)
             CFRunLoopPerformBlock(CFRunLoopGetMain(), kCFRunLoopCommonModes, ^{ [self settle:0]; });
         else [self settle:24];
     };
@@ -634,18 +663,24 @@ static void waitUntil(BOOL (^condition)(void), NSString *event) {
     [self applyPhase];
 }
 - (void)checkDuplicateShelves {
+    // Let UIKit finish the restore transaction and deliver its display link
+    // before requesting the opposite change. Both drains run on the main queue.
     SGRHomeSetShelfShown(nil, YES);
-    waitUntil(^BOOL{
+    HarnessWhen(@"restore every duplicate from a fully collapsed feed", ^BOOL{
         [self.list layoutIfNeeded];
-        return self.list.visibleCells.count && self.list.contentSize.height == 2688;
-    }, @"restore every duplicate from a fully collapsed feed");
-    SGRHomeSetShelfShown(@"Hidden shelf", NO);
-    waitUntil(^BOOL{
-        [self.list layoutIfNeeded];
-        return !self.list.visibleCells.count && self.list.contentSize.height == 0;
-    }, @"hide every duplicate without a new snapshot");
-    self.phase++;
-    [self applyPhase];
+        return self.list.visibleCells.count && self.list.contentSize.height == 2688 && !self.list.hasUncommittedUpdates;
+    }, ^{
+        dispatch_async(dispatch_get_main_queue(), ^{
+            SGRHomeSetShelfShown(@"Hidden shelf", NO);
+            HarnessWhen(@"hide every duplicate without a new snapshot", ^BOOL{
+                [self.list layoutIfNeeded];
+                return !self.list.visibleCells.count && self.list.contentSize.height == 0;
+            }, ^{
+                self.phase++;
+                [self applyPhase];
+            });
+        });
+    });
 }
 @end
 
@@ -668,6 +703,7 @@ static void failed(NSException *exception) {
 int main(int argc, char **argv) {
     @autoreleasepool {
         NSSetUncaughtExceptionHandler(failed);
+        checkGetterBinding();
         Method method = class_getInstanceMethod(NSClassFromString(@"__UIDiffableDataSource"), NSSelectorFromString(@"_storeState:"));
         HARNESS_CHECK(method != NULL);
         storeState = (void *)method_setImplementation(method, (IMP)observeStoreState);

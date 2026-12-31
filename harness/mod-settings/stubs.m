@@ -12,7 +12,9 @@
 #import "Redesigned/Home/Home.h"
 #import "App/About/About.h"
 #import "Shared/AnimatedArtwork/SGAlbumCovers.h"
-#import "Shared/AnimatedArtwork/SGArtistLogos.h"
+#import "Shared/AnimatedArtwork/SGMarks.h"
+dispatch_queue_t SGMarkQueue(void) { return dispatch_get_global_queue(QOS_CLASS_UTILITY,0); }
+void SGMarkSourcesChanged(void) {}
 #import "../shared/no-profile-storage.h"
 UIViewController *SGRArtworkManager(void) { return nil; }
 UIViewController *SGRFolderCoverManager(void) { return nil; }
@@ -60,10 +62,22 @@ UIViewController *SGAllFlagsPage(void) {
 }
 PAGE(SGHeadGesturesSettingsPage) PAGE(SGLabsPage)
 PAGE(SGListeningStatsPage) PAGE(SGLiveActivitySettingsPage) PAGE(SGLockScreenWidgetPage) PAGE(SGNavbarSettingsPage)
-PAGE(SGNowPlayingBarSettingsPage) PAGE(SGQueueSettingsPage) PAGE(SGRAlbumSettingsPage) PAGE(SGRArtistSettingsPage)
+PAGE(SGListeningToolsPage)
+PAGE(SGModeSchedulePage) PAGE(SGAlbumThemesPage)
+PAGE(SGNowPlayingBarSettingsPage) PAGE(SGQueueSettingsPage) PAGE(SGRAlbumSettingsPage)
 PAGE(SGRNavbarSettingsPage)
 PAGE(SGLocalFilesSettingsPage)
-PAGE(SGAlbumSettingsPage) PAGE(SGArtistSettingsPage) PAGE(SGPlaylistSettingsPage)
+PAGE(SGAlbumSettingsPage) PAGE(SGPlaylistSettingsPage)
+// Both artist pages expose the real artwork row. Indexing it needs no provider requests.
+UIViewController *SGArtistSettingsPage(void) {
+    return [[SGModPage alloc] initWithTitle:@"Artists" intro:nil sections:@[SGSection(nil, @[SGMarkSettingsRow()])] footer:nil];
+}
+UIViewController *SGRArtistSettingsPage(void) { return SGArtistSettingsPage(); }
+NSArray<NSString *> *SGMarkOrder(void) { return @[]; }
+NSString *SGMarkLabel(NSString *provider) { return provider; }
+BOOL SGMarkHasAppleToken(void) { return NO; }
+void SGMarkRefresh(NSString *uri, BOOL clear) {}
+void SGMarkNotify(NSString *uri) {}
 PAGE(SGRHomeSettingsPage)
 PAGE(SGSingSettingsPage) PAGE(SGSpatialVoiceSettingsPage) PAGE(SGVibrationsSettingsPage)
 UIViewController *SGRPlayerSettingsPage(NSArray *more) { return blank(@"SGRPlayerSettingsPage"); }
@@ -75,6 +89,8 @@ PAGE(SGRLyricsStylesSettingsPage)
 PAGE(SGLicensesPage) PAGE(SGUpdatePage) PAGE(SGReportListPage)
 
 // AboutSettings.m builds the real Mod rows; their external actions stay offline here.
+NSString *const SGUpdateURL = nil;
+void SGRRefreshTabBar(void) {}
 NSString *SGSpotifyVersion(void) { return @"9.1.90"; }
 NSString *SGUpdateStatus(void) { return @"up to date"; }
 BOOL SGBuildIsBeta(void) { return NO; }
@@ -129,7 +145,10 @@ SGModSection *SGRPlayerButtonsSection(void) { return SGSection(nil, @[]); }
 void SGMotionCacheBytes(void (^done)(uint64_t bytes)) { done(0); }
 void SGMotionCacheClear(void (^done)(BOOL complete)) { done(YES); }
 SGAppFont SGAppFontChosen(void) { return SGAppFontSpotify; }
-NSArray<SGModRow *> *SGAppFontRows(void) { return @[]; }
+NSArray<SGModRow *> *SGAppFontRows(void) {
+    SGModRow *font = SGPageRow(SGL(@"settings.font.row.title", @"Font"), ^UIViewController *{ return [UIViewController new]; });
+    return @[SGSearchIdentified(font, @"page.font")];
+}
 NSArray<SGModSection *> *SGNativeAppearanceSections(void) { return @[]; }
 NSArray<SGModSection *> *SGRAppearanceSections(void) { return @[]; }
 NSArray<SGModSection *> *SGLyricsSourcesSections(BOOL namingSource) { return @[]; }
@@ -171,3 +190,5 @@ SGModRow *SGLyricsRomanisedRow(void) { return SGOptionRow(@"Romanized lyrics", n
 SGModRow *SGMotionSourcesRow(void) { return SGStatRow(@"Sources", ^NSString *{ return @"Canvas, Apple Music"; }); }
 // The lock screen's background rows (LyricsBackgroundSettings.m), empty here.
 NSArray<SGModRow *> *SGLyricsBackgroundRows(NSString *prefix) { return @[]; }
+
+BOOL SGMarkSaveAppleToken(NSString *key) { return !key; }

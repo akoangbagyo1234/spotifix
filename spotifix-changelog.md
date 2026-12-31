@@ -5,6 +5,61 @@ shows in the app (`scripts/whats-new.sh`, run by `tweak/Makefile`): a `## <versi
 `### Fixes` or `### Performance` over one `* ` line for each change. A version with no section here has no What's new
 row. Retrine's own releases are in `CHANGELOG.md`, which the app does not show.
 
+## 1.6.0 (2026-12-31)
+
+### Features
+
+* Albums and playlists open from the cover you tap and fold back into place. Turn this off in Appearance under Open pages from their artwork.
+* The mini player opens with a softer reveal. Skip a track to slide between covers while the playback controls stay in place.
+* On a fresh launch, two ribbons flow together as a beat disappears. Playback buttons, track highlights and Settings icons respond to taps. Choose Standard, Snappy or Reduced under Motion to adjust the feel.
+* Look for the New pill beside tools you haven’t tried. Open Listening tools to find them by category and learn where to use menu shortcuts.
+* Undo a queue edit, take a break to play another song or album, or use Finish By to fit music into the time you have. Queue Timeline estimates when each song starts. Custom Song Trimming remembers where to start and stop a song.
+* Bridge two songs with Echo. See why a pick fits, choose a host personality, space out artists and steer the mood while listening.
+* Save songs and albums for later, compare playlists, choose preferred recordings, tag songs and explore producers through song credits.
+* Revisit this date in earlier years, explore a listening heatmap and replay a past session. See which songs you skip more often and how your listening changes over time.
+* Try adaptive visual modes, train with quieter vocals each pass, or read lyrics with pronunciation and translation together. Keep a music journal and rate songs before revealing them in Blind listening.
+* Open Listening tools from the player menu or Audio & playback. True Shuffle spaces out artists and favours songs you rarely hear. Link songs to keep them together, or preview a smoother order for selected songs.
+* Create Smart Playlists from Liked Songs or your listening history. Saved rules update the list each time you open it.
+* Turn on Playlist Time Machine in Playlist settings to compare visits and recover removed songs. Tracking starts with your first complete visit.
+* Bookmark a moment from the player menu. Open Song Bookmarks to jump back to it.
+* Save a Queue Preset to resume a session later. Snooze a song for a day, week or month and bring it back early in Listening tools.
+* Album Mode pauses shuffle, Echo and AutoMix while you play an album. Turn on Protect album transitions to skip mixing between consecutive tracks on the same disc, even in a playlist.
+* Shape an Echo journey from calm to upbeat or back again. Set the balance of familiar and new songs, avoid repeats for up to 30 days and swap individual picks in a five-song preview.
+* Check how a song will mix with the end of your queue from its menu or an album search result before you add it.
+* Save AutoMix transitions as templates. Apply the same sound and bar offsets to another pair, then adjust the result before saving.
+* Preview artwork and track details when importing files or a folder. Choose the songs to copy. Find matching local albums on artist pages or link the artist yourself.
+* Open Local Files settings to review missing tags and split albums, compare possible duplicates and choose which imported copy to keep.
+* Choose Practice lyrics in the lyrics menu to loop a range of timed lines. Hold a line to save it to Favourite lyrics. Find songs by searching your saved lyrics.
+* Schedule daytime and evening modes in Look & navigation. An album theme takes priority while that album plays, then your schedule or usual mode returns.
+* Tap or drag controls in the player preview to change your layout. Choose Immersive mode in the player menu to see just the artwork and synced lyrics. Tap to return.
+* Preview the mini player, full player and a playlist together without interrupting playback.
+* All 28 modes add a subtle tint to the player and Liquid Glass playlist controls. Artist pages keep the artist’s own backdrop.
+* Animated artwork now tries Apple Music first, then Spotify Canvas, on the player and Lock Screen. Your saved artwork choices still come first.
+* Artist logos appear automatically when available. Touch and hold a name or logo to choose your own.
+* Turn Lyrics Line on or off from the player menu. The change takes effect immediately.
+* With VoiceOver, use Move Up and Move Down to reorder songs in your queue. You’ll hear each song’s new position.
+* Preview your tabs and mini player when choosing an app layout. Settings search shows recent destinations as soon as you open it.
+* Open Local Files in Your Library to browse albums and search editions. Play new imports in Spotify’s usual player, see which song is playing and queue tracks from any album.
+* A new animated waveform shows when pages and songs are loading. It stays still with Reduce Motion enabled.
+
+### Fixes
+
+* The More button beside the song title keeps a single glass background when you change visual modes.
+* Playlists and mixes slide in without waiting for the cover. Late artwork fades in on its own, and Home keeps its color while the top mixes refresh.
+* Tap + in Local Files to import songs directly through the same Files picker as Review import. Hold + to preview or paste songs, or drag audio onto the list.
+* Song titles and artist names stay readable when you switch tracks or reopen the player.
+* Lyric timing follows speed changes, seeks and per-song delays, even when you pause or switch tracks.
+* Changing accounts or replacing a cover no longer lets an older artwork request overwrite the new selection.
+* Closing the landscape player no longer stops it from reopening when you return and rotate your phone.
+
+### Performance
+
+* Lyrics and podcast transcripts update at the next line or cue. Opening the queue or landscape player stops updates to hidden lyrics. Animated covers and lyric effects pause during buffering.
+* Animated lyric backgrounds draw fewer pixels. The mini player does less work when you swipe through a long queue or leave the controls idle.
+* Album pages update individual rows as song titles arrive and keep your place when tracks change height.
+* Settings search builds results as you type. Appearance and Modes load nearby thumbnails first, and browsing pages share artwork requests.
+* Splitting a song with Offline stems uses less memory. You can cancel while the model is loading.
+
 ## 1.5.2 (2026-12-27)
 
 ### Features

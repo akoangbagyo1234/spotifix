@@ -33,12 +33,16 @@
 #import "Shared/MixDJ/MixDJBadge.h"
 #import "Shared/LiveActivity/LiveActivity.h"
 #import "Shared/ListeningStats/ListeningStats.h"
+#import "Shared/ListeningTools/ListeningTools.h"
+#import "Shared/AlbumThemes/AlbumThemes.h"
+#import "Shared/ModeSchedule/ModeSchedule.h"
 #import "Shared/HeadGestures/HeadGestures.h"
 #import "Shared/Player/PlayerSettings.h"
 #import "Shared/Player/DJQueue.h"
 #import "Shared/Sing/Sing.h"
 #import "Shared/Haptics/Haptics.h"
 #import "Shared/AnimatedArtwork/AnimatedArtwork.h"
+#import "Shared/AnimatedArtwork/SGFanart.h"
 #import "Shared/LockScreenLyrics/LockScreenLyrics.h"
 #import "Shared/Lyrics/Lyrics.h"
 #import "Shared/LyricsTranslation/LyricsTranslation.h"
@@ -60,6 +64,7 @@
 #import "RootHeader.h"
 
 static atomic_bool sg_flagOverrideCountDirty = true;
+static NSInteger sg_activeLayout;
 static _Atomic(NSUInteger) sg_flagOverrideCount;
 
 static NSUInteger cachedFlagOverrideCount(void) {
@@ -157,6 +162,10 @@ static NSArray *canonicalPlace(NSArray *place) {
     BOOL player = [root isEqual:@"page.player.native"] || [root isEqual:@"page.player.redesigned"];
     NSArray *prefix = nil;
     if ([root isEqual:@"page.library.redesigned"]) prefix = @[@"page.search.redesigned"];
+    // Keep the original look and insert the new Artist Artwork page only for the former direct switches.
+    else if (place.count == 2 && ([root isEqual:@"page.artists.redesigned"] || [root isEqual:@"page.artists.native"]) &&
+             ([child isEqual:SGRKeyArtistLogo] || [child isEqual:SGKeyFanartLogos]))
+        prefix = @[root, @"page.artistMarks"];
     // Retrine 1.0.2 gave Spotify's own DJ a page, which Spotifix leaves out: its Home rows are Home's again, under the
     // look they were stored for. Its queue rows and Labs flags have no row any more, so a place of theirs finds nothing.
     else if (([root isEqual:@"page.dj.native"] || [root isEqual:@"page.dj.redesigned"]) &&
@@ -265,15 +274,15 @@ static UIViewController *modSettingsPage(void) {
         SGL(@"settings.visual_mode.normal_note", @"Use your usual theme and backgrounds."),
         SGL(@"settings.visual_mode.day_note", @"Wind turbines, clear water and silver glass in the midday sun."),
         SGL(@"settings.visual_mode.night_note", @"The same shoreline under the stars, with deep blue glass."),
-        SGL(@"settings.visual_mode.pixel_note", @"Arcade cabinets, gold keys and a segmented progress bar."),
-        SGL(@"settings.visual_mode.bubbles_note", @"An air bubble off Cabo San Lucas with rounded-square covers and a wavy progress bar."),
-        SGL(@"settings.visual_mode.night_city_note", @"A hologram above Los Angeles. Open the player to reach the bridge in Blade Runner 2049."),
-        SGL(@"settings.visual_mode.periapsis_note", @"Saturn in Interstellar with a precision time scale."),
-        SGL(@"settings.visual_mode.rain_note", @"The Matrix in green code with terminal keys."),
+        SGL(@"settings.visual_mode.pixel_note", @"Arcade cabinets with soft gold highlights."),
+        SGL(@"settings.visual_mode.bubbles_note", @"A sunlit bubble off the coast of Cabo San Lucas."),
+        SGL(@"settings.visual_mode.night_city_note", @"A pink hologram over Los Angeles in Blade Runner 2049."),
+        SGL(@"settings.visual_mode.periapsis_note", @"Saturn as seen in Interstellar."),
+        SGL(@"settings.visual_mode.rain_note", @"Green code from The Matrix."),
         SGL(@"settings.visual_mode.aurora_note", @"Northern lights over a village with mint controls."),
-        SGL(@"settings.visual_mode.sundown_note", @"A roadside motel at dusk with red and cream enamel controls."),
-        SGL(@"settings.visual_mode.luna_note", @"Green hills, a blue taskbar and raised Windows XP buttons."),
-        SGL(@"settings.visual_mode.tokyo_stereo_note", @"A Tokyo street after dark, an orange tape deck key and twin progress meters.")
+        SGL(@"settings.visual_mode.sundown_note", @"A roadside motel in the amber light of dusk."),
+        SGL(@"settings.visual_mode.luna_note", @"Green hills and the blue skies of Windows XP."),
+        SGL(@"settings.visual_mode.tokyo_stereo_note", @"A Tokyo street at night with a hint of mint green.")
     ];
     // The three original cinema modes retain their public names and IDs.
     NSMutableArray *titles = [looks mutableCopy], *details = [notes mutableCopy];
@@ -284,12 +293,24 @@ static UIViewController *modSettingsPage(void) {
         [searchTerms addObjectsFromArray:@[film->film, film->scene]];
         if (!SGModeFilmStyle(mode)) continue;
         [titles addObject:film->film];
-        [details addObject:[NSString stringWithFormat:SGL(@"settings.visual_mode.cinema_note", @"Open the player to reveal %@."), film->scene]];
+        [details addObject:[NSString stringWithFormat:SGL(@"settings.visual_mode.cinema_note", @"Wallpaper · %@"), film->scene]];
     }
     SGModRow *visual = SGChoiceRow(SGL(@"settings.visual_mode.title", @"Mode"), nil, SGKeyVisualMode, titles, SGModeNormal);
     visual.visible = layout.visible;
     visual.page = ^UIViewController *{ return SGModePicker(titles, details); };
     SGWithTile(visual, @"sun.horizon.fill", UIColor.systemCyanColor);
+    SGModRow *schedule = SGSearchIdentified(pageRow(SGL(@"settings.schedule.title", @"Scheduled modes"),
+        @"clock.fill", UIColor.systemIndigoColor, ^UIViewController *{ return SGModeSchedulePage(); }), @"appearance.schedule");
+    SGModRow *albumsMode = SGSearchIdentified(pageRow(SGL(@"settings.albumthemes.title", @"Album themes"),
+        @"rectangle.stack.fill", UIColor.systemPinkColor, ^UIViewController *{ return SGAlbumThemesPage(); }), @"appearance.albumThemes");
+    schedule.visible = albumsMode.visible = visual.visible;
+    SGWithNew(schedule, @"160.listening.schedule");
+    SGWithNew(albumsMode, @"160.listening.albumThemes");
+    albumsMode.searchLeaf = YES;
+
+    SGModRow *appearance = pageRow(SGL(@"settings.main.appearance.title", @"Appearance"), @"paintpalette.fill",
+                                  UIColor.systemTealColor, ^UIViewController *{ return SGAppearancePage(); });
+    appearance.searchControlTitle = SGL(@"settings.appicon.title", @"App icon");
 
     SGModRow *language = SGChoiceRow(SGL(@"settings.mod.language.title", @"Language"), nil, SGKeyLanguage,
         @[SGL(@"settings.mod.language.system", @"System"),
@@ -327,8 +348,8 @@ static UIViewController *modSettingsPage(void) {
         SGRedesignedUIRow(),
         foundBy(layout, SGRKeyHomeLayout, [layouts componentsJoinedByString:@" "]),
         foundBy(visual, SGKeyVisualMode, [[searchTerms componentsJoinedByString:@" "] stringByAppendingString:@" Windows 7 Windows XP Bliss Frutiger Aero Cinema Chroma"]),
-        foundByLook(looked, pageRow(SGL(@"settings.main.appearance.title", @"Appearance"), @"paintpalette.fill", UIColor.systemTealColor, ^UIViewController *{ return SGAppearancePage(); }),
-                @"appearance",
+        schedule, albumsMode,
+        foundByLook(looked, appearance, @"appearance",
                 SGL(@"settings.search.appearance.keywords", @"theme colour color typeface font amoled black dark icon")),
 #if SG_CLOVER
         clover,
@@ -394,9 +415,12 @@ static UIViewController *modSettingsPage(void) {
     SGModRow *stats = foundBy(pageRow(SGL(@"settings.main.listening_stats.title", @"Listening stats"), @"chart.bar.fill", UIColor.systemBlueColor, ^UIViewController *{ return SGListeningStatsPage(); }),
         namedFor(@"listeningstats"), SGL(@"settings.search.listening_stats.keywords", @"statistics history top songs streaks charts"));
     stats.value = ^NSString *{ return SGListeningStatsSummary(); };
+    SGModRow *listening = SGSearchIdentified(pageRow(SGL(@"settings.listening.title", @"Listening tools"),
+        @"music.note.list", UIColor.systemTealColor, ^UIViewController *{ return SGListeningToolsPage(); }), @"listening.tools");
+    SGWithNew(listening, @"160.listening.tools");
     [sections addObject:category(@"audio", SGL(@"settings.main.audio.header", @"Audio & playback"),
         SGL(@"settings.main.audio.summary", @"Effects, karaoke, local files and stats"), @"waveform", UIColor.systemPinkColor,
-        @[audioEffects, sing, playback, stats], nil)];
+        @[audioEffects, sing, playback, listening, stats], nil)];
 
     SGModRow *lock = foundBy(pageRow(SGL(@"settings.main.lock_screen.title", @"Lock screen"), @"lock.iphone", SGColorRGB(0x32ADE6), ^UIViewController *{ return SGLockScreenWidgetPage(); }),
         namedFor(@"lockscreen"), SGL(@"settings.search.lock_screen.keywords", @"lock screen wallpaper moving artwork lyrics widget"));
@@ -504,11 +528,14 @@ static UIViewController *modSettingsPage(void) {
     page.navigationItem.backButtonTitle = @"Spotifix";
     page.tiles = YES;
     page.searchable = YES;
-    // Read once, as the rows are: a switch flipped while the page is open does not move it.
-    page.searchStartsHidden = SGRedesignedUIStored();
-    // The logo and live playback status sit under the search field.
-    // The header reads the DJ by itself; AutoMix's switch reaches it with the tick that reads the rows' values.
-    SGRootHeader *header = [SGRootHeader new];
+    // Leave Search visible on first entry in either look. The table keeps
+    // the user's scroll position when returning from a category.
+    page.searchStartsHidden = NO;
+    SGVisualMode activeMode = SGCurrentVisualMode();
+    NSString *look = nil;
+    if (SGRedesignedUI() && (NSUInteger)sg_activeLayout < layouts.count && (NSUInteger)activeMode < titles.count)
+        look = [NSString stringWithFormat:@"%@ · %@", layouts[sg_activeLayout], titles[activeMode]];
+    SGRootHeader *header = [[SGRootHeader alloc] initWithLook:look];
     page.banner = header;
     __weak SGRootHeader *weakHeader = header;
     page.ticked = ^{ [weakHeader refresh]; };
@@ -779,6 +806,8 @@ static void attachDrawerRow(UICollectionView *list) {
 %end
 
 %ctor {
+    // A pending restart should not relabel the running layout.
+    sg_activeLayout = [NSUserDefaults.standardUserDefaults integerForKey:SGRKeyHomeLayout];
     lastOptimized = SGOptimizedModeActive();
     for (NSString *name in @[NSProcessInfoPowerStateDidChangeNotification, NSProcessInfoThermalStateDidChangeNotification,
                              UIApplicationDidBecomeActiveNotification]) {

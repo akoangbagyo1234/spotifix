@@ -114,7 +114,6 @@ static UIImage *storedPhoto(void) {
 @interface SGRPlayerBackdropView : UIView
 // The part of the view the screen shows at rest, which the photo fills; the whole bounds when empty.
 @property (nonatomic) CGRect screen;
-@property (nonatomic, readonly) BOOL cinema;
 // What it draws now, read again by -reload.
 @property (nonatomic, readonly) SGRPlayerBackgroundKind kind;
 - (void)reload;
@@ -147,10 +146,10 @@ static UIImage *storedPhoto(void) {
     _blur.overrideUserInterfaceStyle = UIUserInterfaceStyleDark;
     [self addSubview:_blur];
     NSNotificationCenter *center = NSNotificationCenter.defaultCenter;
-    [center addObserver:self selector:@selector(reload) name:SGRPlayerPhotoDidChangeNotification object:nil];
+    [center addObserver:self selector:@selector(reloadForChange:) name:SGRPlayerPhotoDidChangeNotification object:nil];
     [center addObserver:self selector:@selector(contrastChanged) name:UIAccessibilityDarkerSystemColorsStatusDidChangeNotification object:nil];
-    if (SGCurrentVisualMode())
-        [center addObserver:self selector:@selector(strengthChanged:) name:SGModeStrengthDidChange object:nil];
+    [center addObserver:self selector:@selector(strengthChanged:) name:SGModeStrengthDidChange object:nil];
+    [center addObserver:self selector:@selector(reloadForChange:) name:SGVisualModeDidChange object:nil];
     [self reload];
     return self;
 }
@@ -159,34 +158,35 @@ static UIImage *storedPhoto(void) {
     [NSNotificationCenter.defaultCenter removeObserver:self];
 }
 
+- (void)reloadForChange:(NSNotification *)note { [self reload]; }
+
 - (void)reload {
     _kind = SGRPlayerBackground();
     [CATransaction begin];
     [CATransaction setDisableActions:YES];
     BOOL wasPoster = _poster;
     _poster = NO;
-    _cinema = NO;
     if (_kind == SGRPlayerBackgroundScene) {
         _strength = SGModePhotoStrength(SGCurrentVisualMode());
-        // The bundled poster is the resting scene. A live Chroma player
-        // owns the plane above it and keeps its own cover and motion policy.
+        // The poster only supplies the wallpaper behind the track's own artwork.
         const SGCinemaStyle *cinema = _strength ? SGModeCinema(SGCurrentVisualMode()) : NULL;
         NSBundle *bundle = cinema ? SGResourceBundle() : nil;
         UIImage *poster = bundle ? [UIImage imageNamed:cinema->poster inBundle:bundle compatibleWithTraitCollection:nil] : nil;
-        _cinema = poster != nil;
-        _poster = _cinema && SGCurrentVisualMode() != SGModeNightCity;
+        _poster = poster && SGCurrentVisualMode() != SGModeNightCity;
         _photo.image = _strength ? (poster ?: SGModeWallpaper()) : nil;
     } else _photo.image = _kind == SGRPlayerBackgroundPhoto ? storedPhoto() : nil;
     // The shop signs are brightest behind the artist and time labels.
     // Anchor one static fade to the visible photo, outside the field's bleed.
     BOOL stereo = _kind == SGRPlayerBackgroundScene && SGCurrentVisualMode() == SGModeTokyoStereo && _photo.image;
     if (wasPoster != _poster) [self setNeedsLayout];
-    if ((stereo || _poster) && !_deck) {
-        _deck = [CAGradientLayer layer];
+    if (stereo || _poster) {
+        if (!_deck) {
+            _deck = [CAGradientLayer layer];
+            [_photo.layer addSublayer:_deck];
+        }
         _deck.colors = _poster ? SGRPosterColors() : @[(id)[UIColor colorWithWhite:0 alpha:0].CGColor,
                          (id)[UIColor colorWithRed:0.05 green:0.08 blue:0.09 alpha:0.68].CGColor,
                          (id)[UIColor colorWithRed:0.05 green:0.08 blue:0.09 alpha:0.94].CGColor];
-        [_photo.layer addSublayer:_deck];
         [self setNeedsLayout];
     }
     _deck.hidden = !(stereo || _poster);
@@ -198,9 +198,7 @@ static UIImage *storedPhoto(void) {
 
 - (void)strengthChanged:(NSNotification *)note {
     if (_kind != SGRPlayerBackgroundScene) return;
-    BOOL showing = _cinema;
     [self reload];
-    if (showing != _cinema && self.superview && self.superview == SGRPlayerField()) SGRPlayerMotionFieldLaidOut();
 }
 
 - (void)contrastChanged {
@@ -321,11 +319,6 @@ CALayer *SGRPlayerMorphBackdrop(UIView *container, CGFloat *feather) {
         default: *feather = .23; break;
     }
     return SGBackgroundSceneIn(container);
-}
-
-BOOL SGRPlayerCinemaShowing(void) {
-    SGRPlayerBackdropView *view = sg_backdrop;
-    return view.cinema && view.superview && view.superview == SGRPlayerField();
 }
 
 BOOL SGRPlayerBackdropShowing(void) {

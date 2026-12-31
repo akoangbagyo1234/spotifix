@@ -192,6 +192,12 @@ class BuildInputSelection(unittest.TestCase):
         self.assertTrue(deferred.isdisjoint(names))
         self.assertFalse(any(shard["simulator"] for shard in matrix))
 
+    def test_fast_release_notes_layout(self):
+        for path in ("tweak/Sources/App/Onboarding/WhatsNew.m", "harness/onboarding/whatsnew-layout-check.inc"):
+            with self.subTest(path=path):
+                fast, _, _ = planner.plan(self.index, [path], False, tier="fast")
+                self.assertIn("Release notes layout", [h["name"] for h in fast])
+
     def test_fast_covers_direct_sing_changes(self):
         paths = ["tweak/Sources/Shared/Sing/SGSingEngine.m"]
         full, _, _ = planner.plan(self.index, paths, False, tier="full")
@@ -209,8 +215,8 @@ class BuildInputSelection(unittest.TestCase):
         ])
 
     def test_tier_manifest_matches_selected_matrix(self):
-        registered = 149
-        for tier, count in (("full", 141), ("weekly", registered)):
+        registered = 155
+        for tier, count in (("full", 147), ("weekly", registered)):
             with self.subTest(tier=tier), TemporaryDirectory() as tmp, \
                     patch.object(planner, "build_index", return_value=self.index), redirect_stdout(io.StringIO()) as out:
                 path = Path(tmp) / "output"
@@ -221,6 +227,33 @@ class BuildInputSelection(unittest.TestCase):
                 self.assertEqual(json.loads(next(s[9:] for s in lines if s.startswith("manifest="))), manifest)
                 shards = json.loads(lines[lines.index("matrix<<HARNESS_MATRIX") + 1])["include"]
                 self.assertEqual(len({name for shard in shards for name in shard["harnesses"].split(",")}), count)
+
+    def test_mode_rendering_and_playlist_actions_select_host_checks(self):
+        for source, names in (
+            ("App/ModePicker.m", {"Mode preview"}),
+            ("Redesigned/Player/PlayerControls.x", {"Mode controls"}),
+            ("Redesigned/Kit/SGRModeFinish.h", {"Mode controls", "Mode preview", "Playlist header and rows"}),
+            ("Core/SGVisualMode.m", {"Mode controls", "Mode preview", "Playlist header and rows"}),
+            ("Redesigned/Playlist/PlaylistRows.x", {"Playlist header and rows"}),
+            ("Redesigned/Playlist/PlaylistHeader.x", {"Playlist header and rows"}),
+        ):
+            with self.subTest(source=source):
+                selected, _, _ = planner.plan(self.index, ["tweak/Sources/" + source], False, tier="fast")
+                self.assertTrue(names <= {entry["name"] for entry in selected})
+
+    def test_album_loading_and_artist_providers_select_host_checks(self):
+        for source, name in (
+            ("Redesigned/Album/AlbumSections.x", "Album notes"),
+            ("Redesigned/Album/AlbumRows.x", "Album ordinal layout"),
+            ("Redesigned/Kit/SGRPageLayout.x", "Album page layout"),
+            ("Redesigned/Kit/SGRRefit.h", "Album page layout"),
+            ("Shared/AnimatedArtwork/SGMarkApple.m", "Artist artwork providers"),
+            ("Shared/AnimatedArtwork/SGMarkWiki.m", "Artist artwork providers"),
+            ("Shared/AnimatedArtwork/SGMarkCatalog.m", "Artist artwork providers"),
+        ):
+            with self.subTest(source=source):
+                selected, _, _ = planner.plan(self.index, ["tweak/Sources/" + source], False, tier="fast")
+                self.assertIn(name, {entry["name"] for entry in selected})
 
     def test_bulk_translation_session_and_page_layout_select_host_check(self):
         for source in ("Redesigned/BulkTranslation/BulkSession.m", "Redesigned/BulkTranslation/BulkTracks.m",

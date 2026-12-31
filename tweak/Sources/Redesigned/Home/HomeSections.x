@@ -63,6 +63,7 @@ typedef NS_ENUM(NSInteger, SGRHomeModelRead) {
 @property CGFloat shelfEstimate;
 @property (nonatomic, strong) NSNumber *gridSection;
 @property CGFloat gridHeight;
+@property (nonatomic, strong) NSNumber *shelfRestY;
 @property (nonatomic, strong) NSIndexSet *modelSections;
 @property (nonatomic, copy) NSArray *model;
 @property (nonatomic, strong) NSIndexPath *banner;
@@ -78,8 +79,16 @@ typedef NS_ENUM(NSInteger, SGRHomeModelRead) {
 @interface SGRHomeDrainWake : NSObject
 @property (nonatomic, weak) SGRHomeSectionsState *owner;
 @end
-@implementation SGRHomeDrainWake
-- (void)tick:(CADisplayLink *)link { [_owner drain]; }
+@implementation SGRHomeDrainWake {
+    NSUInteger _attempts;
+}
+- (void)tick:(CADisplayLink *)link {
+    SGRHomeSectionsState *state = _owner;
+    [state drain];
+    // Ordinary diffs settle in a few frames. Waiting on a long UIKit
+    // transaction should not keep polling at the display's full refresh rate.
+    if (state.link == link && ++_attempts == 6) link.preferredFrameRateRange = CAFrameRateRangeMake(10, 15, 15);
+}
 @end
 
 @interface SGRHomeFeed : NSObject
@@ -98,7 +107,20 @@ static NSHashTable<SGRHomeSectionsState *> *sg_homeStates;
 static id sendIfAnswered(id object, NSString *name) {
     SEL selector = NSSelectorFromString(name);
     Method method = class_getInstanceMethod(object_getClass(object), selector);
-    return SGWGMethodMatches(method, "@", @[]) ? ((id (*)(id, SEL))objc_msgSend)(object, selector) : nil;
+    if (!method) return nil;
+    // The store can run off main. Remember verified methods per thread so a
+    // sizing pass need not copy and free three type strings per getter call.
+    // Never cache the IMP or its answer: a new binding can change both.
+    enum { capacity = 8 };
+    static _Thread_local Method objects[capacity];
+    static _Thread_local unsigned cursor;
+    unsigned i = 0;
+    while (i < capacity && objects[i] != method) ++i;
+    if (i == capacity) {
+        if (!SGWGMethodMatches(method, "@", @[])) return nil;
+        objects[cursor++ % capacity] = method;
+    }
+    return ((id (*)(id, SEL))objc_msgSend)(object, selector);
 }
 
 static UICollectionView *homeListOf(id source) {
@@ -186,6 +208,7 @@ static SGRHomeSectionsState *stateForList(UICollectionView *list) {
         state.shelfHeights = [NSMutableDictionary dictionary];
         state.shelfEstimate = 0;
         state.gridSection = nil;
+        state.shelfRestY = nil;
     }
     if (state.layout != list.collectionViewLayout) {
         state.layout = list.collectionViewLayout;
@@ -251,6 +274,10 @@ static BOOL settled(SGRHomeSectionsState *state) {
         state.receipt == objc_getAssociatedObject(state.source, &kLatestReceipt);
 }
 
+static BOOL shelfListIdle(UICollectionView *list) {
+    return list.window && !list.tracking && !list.dragging && !list.decelerating;
+}
+
 id SGRHomeArtworkSlots(UICollectionView *list, NSIndexPath **banner, NSIndexPath **shelf, NSIndexPath **playlist) {
     SGRHomeSectionsState *state = stateForList(list);
     if (!state.hasModel || !settled(state)) return nil;
@@ -270,7 +297,7 @@ id SGRHomeArtworkSlots(UICollectionView *list, NSIndexPath **banner, NSIndexPath
     NSNotificationCenter *center = NSNotificationCenter.defaultCenter;
     [center addObserver:self selector:@selector(shelvesChanged:) name:SGRHomeShelvesChanged object:nil];
     _backgroundObserver = [center addObserverForName:UIApplicationDidEnterBackgroundNotification object:nil queue:nil usingBlock:^(NSNotification *note) {
-        dispatch_block_t stop = ^{ weak.background = YES; [weak stopLink]; };
+        dispatch_block_t stop = ^{ weak.background = YES; weak.shelfRestY = nil; [weak stopLink]; };
         if (NSThread.isMainThread) stop(); else dispatch_async(dispatch_get_main_queue(), stop);
     }];
     _foregroundObserver = [center addObserverForName:UIApplicationWillEnterForegroundNotification object:nil queue:nil usingBlock:^(NSNotification *note) {
@@ -278,8 +305,15 @@ id SGRHomeArtworkSlots(UICollectionView *list, NSIndexPath **banner, NSIndexPath
     }];
     return self;
 }
+- (void)rememberShelfEdge {
+    CGFloat y = _list.contentOffset.y;
+    _shelfRestY = shelfListIdle(_list) && y >= -_list.adjustedContentInset.top - 0.5 && y <= 0.5 ? @(y) : nil;
+}
 - (void)shelvesChanged:(NSNotification *)note {
     if (stateForList(_list) != self) return;
+    // Heading actions use the Settings notification, while the Focus menu
+    // calls SGRHomeRefreshShelves directly. Both can move the first shelf.
+    [self rememberShelfEdge];
     [_shelfHeights removeAllObjects];
     _shelfEstimate = 0;
     [_known removeAllIndexes];
@@ -289,6 +323,26 @@ id SGRHomeArtworkSlots(UICollectionView *list, NSIndexPath **banner, NSIndexPath
     classifyModel(self);
 }
 - (void)stopLink { [_link invalidate]; _link = nil; }
+- (void)wakeOnDisplay {
+    if (_link) return;
+    SGRHomeDrainWake *wake = [SGRHomeDrainWake new];
+    wake.owner = self;
+    _link = [CADisplayLink displayLinkWithTarget:wake selector:@selector(tick:)];
+    [_link addToRunLoop:NSRunLoop.mainRunLoop forMode:NSRunLoopCommonModes];
+}
+- (void)restoreShelfEdge {
+    UICollectionView *list = _list;
+    // An explicit jump to another viewport or a gesture ends the adjustment.
+    // Only correct a re-anchoring within the original screen of this feed.
+    if (!shelfListIdle(list) || fabs(list.contentOffset.y - _shelfRestY.doubleValue) >= list.bounds.size.height) {
+        _shelfRestY = nil;
+        return;
+    }
+    [list layoutIfNeeded];
+    if (stateForList(list) != self || !_shelfRestY || !shelfListIdle(list)) return;
+    CGFloat y = MAX(_shelfRestY.doubleValue, -list.adjustedContentInset.top);
+    if (fabs(list.contentOffset.y - y) > 0.5) list.contentOffset = CGPointMake(list.contentOffset.x, y);
+}
 - (void)dealloc {
     [_link invalidate];
     [NSNotificationCenter.defaultCenter removeObserver:_backgroundObserver];
@@ -302,20 +356,21 @@ id SGRHomeArtworkSlots(UICollectionView *list, NSIndexPath **banner, NSIndexPath
 }
 - (void)drain {
     UICollectionView *list = _list;
-    if (!list.window || _background || stateForList(list) != self || !(_dirty || _notify || _refit.count)) {
+    if (!list.window || _background || stateForList(list) != self || !(_dirty || _notify || _refit.count || _shelfRestY)) {
+        _shelfRestY = nil;
         [self stopLink];
         return;
     }
     if (!settled(self)) {
-        if (!_link) {
-            SGRHomeDrainWake *wake = [SGRHomeDrainWake new];
-            wake.owner = self;
-            _link = [CADisplayLink displayLinkWithTarget:wake selector:@selector(tick:)];
-            [_link addToRunLoop:NSRunLoop.mainRunLoop forMode:NSRunLoopCommonModes];
-        }
+        [self wakeOnDisplay];
         return;
     }
     [self stopLink];
+    if (!_dirty && !_notify && !_refit.count) {
+        [self restoreShelfEdge];
+        _shelfRestY = nil;
+        return;
+    }
     // Spotify can publish the matching renderer snapshot just after UIKit stores it.
     // Resolve that handoff before offscreen hidden shelves become scroll-time estimates.
     publishModel(self, SGRHomeModelAwaitingGeneration);
@@ -369,6 +424,13 @@ id SGRHomeArtworkSlots(UICollectionView *list, NSIndexPath **banner, NSIndexPath
         if (settled(self)) [layout invalidateLayout];
         else { _dirty = YES; [self requestDrain]; }
     }
+    // UIKit can re-anchor the grid after the old first card has shrunk.
+    // Keep the resting edge through self-sizing and one settled display pass.
+    if (_shelfRestY && epoch == _receipt && layout == list.collectionViewLayout) {
+        if (settled(self)) [self restoreShelfEdge];
+        if (!geometry) _shelfRestY = nil;
+        else if (_shelfRestY) [self wakeOnDisplay];
+    }
     if (notify && SGBelowiOS26()) SGRHomeContentChanged(list);
 }
 @end
@@ -391,7 +453,9 @@ BOOL SGRHomeCanEditShelves(UICollectionView *list) {
 void SGRHomeRefreshShelves(UICollectionView *list) {
     // The renderer can have advanced beyond the committed snapshot. Preserve all
     // non-shelf classifications, especially previews unsafe to construct on demand.
-    if (!stateForList(list)) [list.collectionViewLayout invalidateLayout];
+    SGRHomeSectionsState *current = stateForList(list);
+    if (!current) [list.collectionViewLayout invalidateLayout];
+    [current rememberShelfEdge];
     for (SGRHomeSectionsState *state in sg_homeStates.allObjects) {
         if (stateForList(state.list) != state) continue;
         for (NSNumber *section in state.shelves) {
@@ -540,7 +604,8 @@ static void finishStore(id source, SGRHomeStoreReceipt *receipt) {
 - (void)didMoveToWindow {
     %orig;
     SGRHomeSectionsState *state = objc_getAssociatedObject(self, &kListState);
-    if (self.window) [state requestDrain]; else [state stopLink];
+    if (self.window) [state requestDrain];
+    else { state.shelfRestY = nil; [state stopLink]; }
 }
 %end
 
@@ -612,8 +677,7 @@ static SGRHomeKind kindForEntry(id entry, NSString **shelfName) {
         NSArray *heading = entry[1];
         if (heading.count != 2) return SGRHomeKindPending;
         NSString *identity = SGRHomeShelfIdentityFrom(heading[0], heading[1]);
-        *shelfName = identity;
-        SGRHomeNoteShelf(identity);
+        *shelfName = identity; // classifyModel records all named shelves in one defaults write.
         return SGRHomeShelfHidden(identity) ? SGRHomeKindDrop : SGRHomeKindKeep;
     }
     return SGRHomeKindPending;
@@ -778,14 +842,21 @@ void SGRHomeMeasureAgain(UIView *view) {
         result.size = CGSizeMake(result.size.width, 0);
         if (log) SGLog(@"redesign home: dropped a section of %@", rootName);
     } else if (kind == SGRHomeKindKeep) {
-        // Cells are reused across kinds: one collapsed before holds a section to keep now.
-        if (collapsed) SGRRestoreCell(cell, &kCollapsedKey);
+        // UIKit can retain a collapsed cell across a hide and restore. A fit
+        // made while its content was hidden can still report zero to Top Picks.
+        if (collapsed) {
+            SGRRestoreCell(cell, &kCollapsedKey);
+            if (result.size.height <= 0) result = %orig;
+        }
         // The page's color (HomeHeader.x) shows through a kept section; Spotify paints a shelf black on each configure.
         UIView *root = content.subviews.firstObject.subviews.firstObject;
         if (state && SGRHomeLook() && result.size.height > 0 && [root isKindOfClass:UICollectionView.class]) {
             if ([root isKindOfClass:NSClassFromString(@"_TtC16Home_CarouselKit29TouchCancellingCollectionView")]) {
-                state.shelfHeights[@(section)] = @(result.size.height);
-                if (!state.shelfEstimate && !SGRHomeTopPicksHeight(state.layout, state.receipt, section)) {
+                // An enlarged row has its own measurement. Never let it seed
+                // the height of ordinary offscreen shelves when the pin moves.
+                CGFloat large = SGRHomeTopPicksHeight(state.layout, state.receipt, section);
+                if (!large || result.size.height < large) state.shelfHeights[@(section)] = @(result.size.height);
+                if (!state.shelfEstimate && !large) {
                     state.dirty = YES;
                     [state requestDrain];
                 }

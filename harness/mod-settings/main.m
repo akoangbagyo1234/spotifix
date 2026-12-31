@@ -23,6 +23,7 @@
 #import <objc/runtime.h>
 #import "Core/SGCore.h"
 #import "Core/SGPowerMode.h"
+#import "Core/SGAccentWash.h"
 #import "Settings/SGPage.h"
 #import "Settings/SGModPage.h"
 #import "Settings/SGPageStyle.h"
@@ -31,6 +32,7 @@
 #import "Shared/Flags/Flags.h"
 #import "Shared/Gestures/Gestures.h"
 #import "App/About/About.h"
+#import "App/Appearance/Studio.h"
 #import "App/Pages.h"
 #import "Core/SGVisualMode.h"
 #import "App/Onboarding/Onboarding.h"
@@ -273,66 +275,97 @@ static void checkOptimizedMode(SGModRow *power) {
     power.changed(SGEnabled(power.key));
 }
 
-static void findViews(UIView *root, Class kind, NSMutableArray *found);
+@interface StudioLightTheme : NSObject <SGPageTheme>
+@end
+@implementation StudioLightTheme
+- (UIUserInterfaceStyle)style { return UIUserInterfaceStyleLight; }
+- (UIColor *)accent { return UIColor.blueColor; }
+- (UIColor *)canvas { return UIColor.whiteColor; }
+- (UIColor *)card { return UIColor.whiteColor; }
+- (UIColor *)primary { return UIColor.blackColor; }
+- (UIColor *)secondary { return UIColor.darkGrayColor; }
+- (UIColor *)hairline { return UIColor.lightGrayColor; }
+@end
 
-// Simulate choosing two different strengths and backing out of the page.
-// A swipe or a thumbnail tap is only a preview, including after a restart was deferred.
-static void checkModeDraft(SGModRow *row, void (^check)(BOOL, NSString *)) {
-    if (!row.page) { check(NO, @"missing mode picker"); return; }
-    NSUserDefaults *defaults = NSUserDefaults.standardUserDefaults;
-    id oldChoice = [defaults objectForKey:SGKeyVisualMode];
-    id oldStrengths = [defaults objectForKey:SGKeyModeStrengths];
-    UIViewController *picker = row.page();
-    NSMutableArray *controls = [NSMutableArray array];
-    findViews(picker.view, UIControl.class, controls);
-    NSMutableDictionary *chips = [NSMutableDictionary dictionary];
-    UISlider *strength = nil;
-    UISegmentedControl *collection = nil, *frame = nil;
-    for (UIControl *control in controls) {
-        if ([control.accessibilityIdentifier isEqual:@"spotifix.collection"]) collection = (id)control;
-        if ([control.accessibilityIdentifier isEqual:@"spotifix.cinema.frame"]) frame = (id)control;
-        if ([control.accessibilityIdentifier isEqual:@"spotifix.mode.strength"]) strength = (UISlider *)control;
-        else if ([control.accessibilityIdentifier hasPrefix:@"spotifix.mode."]) chips[@(control.tag)] = control;
-    }
-    check(chips.count == SGModeCount && strength && picker.navigationItem.rightBarButtonItem, @"all modes, slider and Save");
-    [chips[@(SGModeNightCity)] sendActionsForControlEvents:UIControlEventTouchUpInside];
-    strength.value = 36;
-    [strength sendActionsForControlEvents:UIControlEventValueChanged];
-    [chips[@(SGModeLunaXP)] sendActionsForControlEvents:UIControlEventTouchUpInside];
-    strength.value = 0;
-    [strength sendActionsForControlEvents:UIControlEventValueChanged];
-    [chips[@(SGModeNightCity)] sendActionsForControlEvents:UIControlEventTouchUpInside];
-    check(strength.value == 36, @"each mode keeps its draft strength");
-    check(collection && frame, @"Cinema collection and player preview");
-    collection.selectedSegmentIndex = 1;
-    [collection sendActionsForControlEvents:UIControlEventValueChanged];
-    NSInteger count = 0;
-    for (UIButton *chip in chips.allValues) {
-        if (chip.hidden) continue;
-        check(SGModeCinema(chip.tag) != NULL, @"only films in Cinema");
-        ++count;
-    }
-    check(count == 20, @"all twenty Cinema scenes are available");
-    [chips[@(SGModeArrakis)] sendActionsForControlEvents:UIControlEventTouchUpInside];
-    frame.selectedSegmentIndex = 1;
-    [frame sendActionsForControlEvents:UIControlEventValueChanged];
-    strength.value = 51;
-    [strength sendActionsForControlEvents:UIControlEventValueChanged];
-    collection.selectedSegmentIndex = 0;
-    [collection sendActionsForControlEvents:UIControlEventValueChanged];
-    check(strength.value == 36 && frame.selectedSegmentIndex == 0, @"return to the original draft");
-    collection.selectedSegmentIndex = 1;
-    [collection sendActionsForControlEvents:UIControlEventValueChanged];
-    check(strength.value == 51, @"the film draft survived the collection switch");
-    collection.selectedSegmentIndex = 0;
-    [collection sendActionsForControlEvents:UIControlEventValueChanged];
-    [chips[@(SGModeNormal)] sendActionsForControlEvents:UIControlEventTouchUpInside];
-    check(strength.superview.hidden, @"Normal has no mode wallpaper");
-    picker = nil;
-    check([([defaults objectForKey:SGKeyVisualMode] ?: NSNull.null) isEqual:oldChoice ?: NSNull.null] &&
-          [([defaults objectForKey:SGKeyModeStrengths] ?: NSNull.null) isEqual:oldStrengths ?: NSNull.null],
-          @"backing out of a preview does not write preferences");
+@protocol HeaderLayout <NSObject>
+- (CGFloat)layoutForWidth:(CGFloat)width inset:(CGFloat)inset;
+@end
+
+@interface SGStudioIconTile : UIControl
+- (instancetype)initWithName:(NSString *)name;
+- (void)loadPictureIfNeeded;
+@end
+@interface SGStudioIconScroll : UIScrollView
+- (void)displayTiles:(NSArray<SGStudioIconTile *> *)tiles;
+@end
+@interface StudioTileProbe : SGStudioIconTile
+@property (nonatomic) NSUInteger requests;
+@end
+@implementation StudioTileProbe
+- (void)loadPictureIfNeeded {
+    self.requests++;
+    [super loadPictureIfNeeded];
 }
+@end
+
+static void checkIconStrip(void) {
+    SGStudioIconScroll *strip = [[SGStudioIconScroll alloc] initWithFrame:CGRectMake(0, 0, 320, 108)];
+    NSMutableArray<StudioTileProbe *> *tiles = [NSMutableArray array];
+    for (NSUInteger i = 0; i < 24; i++) {
+        StudioTileProbe *tile = [[StudioTileProbe alloc] initWithName:nil];
+        tile.frame = CGRectMake(i * 84, 0, 84, 108);
+        [strip addSubview:tile];
+        [tiles addObject:tile];
+        HARNESS_CHECK(!((UIImageView *)[tile valueForKey:@"image"]).image);
+    }
+    strip.contentSize = CGSizeMake(tiles.count * 84, 108);
+    [strip displayTiles:tiles];
+    for (NSUInteger i = 0; i < 120; i++) {
+        [strip setNeedsLayout];
+        [strip layoutIfNeeded];
+    }
+    for (NSUInteger i = 0; i < tiles.count; i++) HARNESS_CHECK(tiles[i].requests == (i < 5));
+    strip.contentOffset = CGPointMake(12 * 84, 0);
+    [strip layoutIfNeeded];
+    for (NSUInteger i = 0; i < tiles.count; i++) HARNESS_CHECK(tiles[i].requests == (i < 5 || (i >= 11 && i < 17)));
+}
+
+static void checkSettingsHeaders(void) {
+    checkIconStrip();
+    id<SGPageTheme> saved = SGPageColors;
+    SGPageColors = [StudioLightTheme new];
+    UITableViewController *appearance = (id)SGStudioAppearancePage(@[]);
+    UITableViewController *about = (id)SGAboutPage();
+    UIView<HeaderLayout> *header = (id)appearance.tableView.tableHeaderView;
+    UIView<HeaderLayout> *identity = (id)about.tableView.tableHeaderView;
+    HARNESS_CHECK(header && identity);
+    UIView *preview = [header valueForKey:@"preview"];
+    UILabel *name = [identity valueForKey:@"name"], *title = [preview valueForKey:@"title"];
+    UILabel *accent = [header valueForKey:@"accentName"];
+    HARNESS_CHECK([name.textColor isEqual:UIColor.blackColor] && SGColorReadsOn(title.textColor, preview.backgroundColor, 4.5));
+    HARNESS_CHECK(SGColorReadsOn(accent.textColor, SGPageBackground(), 4.5));
+    CGFloat height = [header layoutForWidth:320 inset:16];
+    HARNESS_CHECK(height > 0 && preview.frame.size.width == 288);
+    UIButton *collections = [header valueForKey:@"collectionButton"];
+    UIMenu *menu = collections.menu;
+    for (NSUInteger i = 0; i < 120; i++) HARNESS_CHECK([header layoutForWidth:320 inset:16] == height);
+    [NSNotificationCenter.defaultCenter postNotificationName:SGAccentWashDidChangeNotification object:nil];
+    HARNESS_CHECK(collections.menu == menu && preview.accessibilityValue.length);
+    [header layoutForWidth:440 inset:24];
+    HARNESS_CHECK(preview.frame.size.width == 392);
+    identity.semanticContentAttribute = UISemanticContentAttributeForceLeftToRight;
+    [identity layoutForWidth:320 inset:16];
+    UIImageView *logo = [identity valueForKey:@"logo"];
+    HARNESS_CHECK(CGRectGetMinX(logo.frame) == 16);
+    identity.semanticContentAttribute = UISemanticContentAttributeForceRightToLeft;
+    [identity layoutForWidth:320 inset:16];
+    HARNESS_CHECK(CGRectGetMaxX(logo.frame) == 304);
+    SGPageColors = saved;
+    [NSNotificationCenter.defaultCenter postNotificationName:SGPageThemeDidChange object:saved];
+    HARNESS_CHECK([name.textColor isEqual:SGPagePrimary()]);
+}
+
+#import "mode-preview-check.inc"
 
 // A real search over the page Mod Settings makes: the places its rows are stored as are the rows' own names (their
 // searchIdentifier, else their key), never their titles, so a place survives a language switch and a look switch.
@@ -362,7 +395,7 @@ static NSUInteger searchPlacesChecks(void) {
     NSArray<SGModRow *> *primary = page.sections.firstObject.rows;
     check(primary.count == 2 && [primary.firstObject.searchIdentifier isEqual:@"page.dj"] &&
           [primary.lastObject.searchIdentifier isEqual:@"page.automix"], @"DJ and AutoMix always lead, even above signing warnings");
-    SGModRow *power = nil, *layout = nil, *visual = nil;
+    SGModRow *power = nil, *layout = nil, *visual = nil, *schedule = nil, *albumThemes = nil, *listening = nil;
     SGModRow *discord = page.sections.lastObject.rows.firstObject;
     check(page.sections.lastObject.rows.count == 1 && [discord.searchIdentifier isEqual:@"community.discord"] &&
           discord.action && discord.subtitle.length && !discord.page, @"Discord is a single link below all settings");
@@ -371,10 +404,16 @@ static NSUInteger searchPlacesChecks(void) {
         SGModPage *child = link.page ? (SGModPage *)link.page() : nil;
         check([child isKindOfClass:SGModPage.class] && [child.title isEqual:link.title] &&
               child.sections.firstObject.rows.count && child.tiles, @"each category opens a named page with its settings");
+        if ([link.title isEqual:headings[2]]) {
+            for (SGModRow *row in child.sections.firstObject.rows)
+                if ([row.searchIdentifier isEqual:@"listening.tools"]) listening = row;
+        }
         if ([link.title isEqual:headings.firstObject]) {
             for (SGModRow *row in child.sections.firstObject.rows) {
                 if ([row.key isEqual:SGKeyOptimizeLowPower]) power = row;
                 if ([row.searchIdentifier isEqual:SGRKeyHomeLayout]) layout = row;
+                if ([row.searchIdentifier isEqual:@"appearance.schedule"]) schedule = row;
+                if ([row.searchIdentifier isEqual:@"appearance.albumThemes"]) albumThemes = row;
                 if ([row.searchIdentifier isEqual:@"spotifyglass.redesign.visualMode"]) {
                     visual = row;
                     NSArray *rows = child.sections.firstObject.rows;
@@ -387,7 +426,16 @@ static NSUInteger searchPlacesChecks(void) {
     check([namedSections isEqual:headings], @"six categories in navigation order");
     checkLayoutSettings(layout);
     check(visual.choice && visual.visible, @"the visual mode picker is searchable");
-    checkModeDraft(visual, check);
+    check(listening.page && listening.page(), @"Audio & playback opens Listening tools");
+    check([listening.markedNewAs isEqual:@"160.listening.tools"] &&
+          [schedule.markedNewAs isEqual:@"160.listening.schedule"] &&
+          [albumThemes.markedNewAs isEqual:@"160.listening.albumThemes"],
+          @"new listening and appearance pages have independent New pills");
+    check(schedule.page && albumThemes.page && schedule.visible && albumThemes.visible &&
+          schedule.visible() == visual.visible() && albumThemes.visible() == visual.visible(),
+          @"automatic mode settings follow the same layout gate as the visual picker");
+    checkModeDraft(visual.page, check);
+    checkSettingsHeaders();
     checkOptimizedMode(power);
     // Search the visible language, but keep the stored place independent of it. Reindex the same open
     // page after a look switch, as live search does when settings change.
@@ -409,6 +457,21 @@ static NSUInteger searchPlacesChecks(void) {
         check(!titled, @"no place is a row's title");
         NSArray *place = look.boolValue ? @[@"page.appearance.redesigned"] : @[@"page.appearance.native"];
         check([hits.firstObject.place isEqualToArray:place], @"the Appearance row's place names the stored look");
+        NSArray *fontPlace = [place arrayByAddingObject:@"page.font"];
+        NSArray *icons = [[index hitsForQuery:SGL(@"settings.appicon.title", @"App icon")] valueForKey:@"place"];
+        check([icons.firstObject isEqual:place] && ![icons containsObject:fontPlace],
+              @"the gallery caption finds Appearance without sending icon searches to Font");
+        NSArray *fonts = [[index hitsForQuery:SGL(@"settings.font.row.title", @"Font")] valueForKey:@"place"];
+        check([fonts containsObject:fontPlace], @"the font picker stays searchable inside Appearance");
+        NSArray *modes = [[index hitsForQuery:@"Windows XP"] valueForKey:@"place"];
+        check([modes containsObject:@[SGKeyVisualMode]] == look.boolValue, @"mode aliases follow the selected layout");
+        SGSearchForgetRecents();
+        [index rememberPlace:place];
+        SGSettingsIndex *recent = [SGSettingsIndex new];
+        [recent startWithRoot:page recentsOnly:YES];
+        SGSettingsHit *gallery = recent.recentHits.firstObject;
+        check([gallery.place isEqual:place] && gallery.opens && gallery.open && [gallery.open().title isEqual:gallery.title],
+              @"opening the recent icon destination goes directly to the selected look's Appearance page");
         NSArray *libraryPlace = look.boolValue ? @[@"page.search.redesigned", @"spotifyglass.redesign.library.hideChips"]
                                                : @[@"page.search.native", @"spotifyglass.adblock.searchVideos"];
         NSString *libraryQuery = look.boolValue ? SGL(@"settings.library.compact.title", @"Compact library")
@@ -429,6 +492,32 @@ static NSUInteger searchPlacesChecks(void) {
         NSArray *translation = @[look.boolValue ? @"page.lyrics.redesigned" : @"page.lyrics.native", @"page.lyrics.translation", @"spotifyglass.lyrics.translationPrompt"];
         [legacy rememberPlace:@[@"page.lyrics.redesigned", translation[1], @"page.lyrics.gemini", translation[2]]];
         check([index.recentHits.firstObject.place isEqual:translation], @"both looks resolve the shared translation prompt");
+
+        // 1.5.2 put the provider switches directly under Artists in Redesigned.
+        // Exercise the same paths in Native, where the shared artwork page is new.
+        NSString *artist = look.boolValue ? @"page.artists.redesigned" : @"page.artists.native";
+        NSString *otherArtist = look.boolValue ? @"page.artists.native" : @"page.artists.redesigned";
+        NSString *appleKey = @"spotifyglass.redesign.artist.logo", *fanartKey = @"spotifyglass.redesign.artist.fanartLogos";
+        NSArray *artwork = @[artist, @"page.artistMarks"];
+        NSArray *apple = [artwork arrayByAddingObject:appleKey], *fanart = [artwork arrayByAddingObject:fanartKey];
+        NSArray *otherApple = @[otherArtist, @"page.artistMarks", appleKey];
+        NSString *artworkTitle = SGL(@"marks.title", @"Artist Artwork");
+        check([[[index hitsForQuery:artworkTitle] valueForKey:@"place"] containsObject:artwork],
+              @"Artist Artwork itself has a stable, look-specific search destination");
+        [NSUserDefaults.standardUserDefaults setObject:@[@[artist, appleKey], place, @[artist, fanartKey], apple,
+                                                          @[otherArtist, appleKey], @[@"page.dj"]] forKey:SGKeySearchRecents];
+        [recent startWithRoot:page recentsOnly:YES];
+        while (recent.running) [recent step];
+        NSArray *expected = @[apple, place, fanart, @[@"page.dj"]];
+        check([[recent.recentHits valueForKey:@"place"] isEqual:expected] &&
+              [[index.recentHits valueForKey:@"place"] isEqual:expected],
+              @"both indexes preserve recency, merge duplicate artwork paths and hide the other look");
+        SGSettingsHit *provider = recent.recentHits.firstObject;
+        check(provider.open && !provider.opens && [provider.open().title isEqual:artworkTitle],
+              @"a migrated provider switch opens its new Artist Artwork parent");
+        [recent rememberPlace:fanart];
+        check([SGSearchRecents() isEqual:@[fanart, apple, place, otherApple, @[@"page.dj"]]],
+              @"reopening a provider saves canonical paths once and retains the other look's history");
     }
     SGSearchForgetRecents();
     SGSetEnabled(SGKeyRedesign, savedLook);
@@ -642,11 +731,6 @@ static void refactorChecks(void) {
     SGOpenModSettings(container.view);
     HARNESS_CHECK([first.topViewController.title isEqualToString:@"Spotifix"]);
     NSLog(@"[harness] refactor checks PASS");
-}
-
-static void findViews(UIView *root, Class kind, NSMutableArray *found) {
-    if ([root isKindOfClass:kind]) [found addObject:root];
-    for (UIView *sub in root.subviews) findViews(sub, kind, found);
 }
 
 // With `rows` on the launch line, Spotify's settings list controller and the side drawer's list by their own

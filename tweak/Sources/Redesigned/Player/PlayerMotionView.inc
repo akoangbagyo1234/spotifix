@@ -1,3 +1,5 @@
+#import "Shared/Player/SGPlayerClock.h"
+
 @interface SGRPlayerMotionView : UIView <SGPlayerStateObserver>
 @property (nonatomic, readonly) BOOL inkMoving;
 #if SG_CLOVER
@@ -6,6 +8,7 @@
 @property (nonatomic) CGFloat screenHeight;
 // Plays inside the cover, filling it: no foot, dim or blur. Set before -playFile:poster:.
 @property (nonatomic) BOOL inCover;
+@property (nonatomic) BOOL canvas;
 // Runs when the clip is given up: it drew nothing kGiveUp seconds after it was first on screen in front, or
 // its item or the looper failed kRebuildsMost times. The owner takes the clip away, so the poster or Fluid
 // shows instead; `why` says which, for the log.
@@ -58,7 +61,7 @@
     CGFloat _aspect;
     NSTimer *_firstFrameDeadline;
     BOOL _checking;   // a failure's pass is on its way, so the item and the looper are read once for it
-    BOOL _stopped;
+    BOOL _stopped, _advancing;
     BOOL _drawWatched;   // the layer's readiness is observed, so it comes off once
     BOOL _playerWatched;
     BOOL _looperWatched;
@@ -213,7 +216,7 @@ static CAReplicatorLayer *softCopy(void) {
     [self addSubview:_seamBlur];
 
     NSNotificationCenter *center = NSNotificationCenter.defaultCenter;
-    SGRObserveSceneChanges(self, @selector(updateMotion));
+    [center addObserver:self selector:@selector(sceneActivityChanged:) name:SGSceneActivityDidChangeNotification object:nil];
     for (NSNotificationName name in @[UIApplicationDidBecomeActiveNotification, UIApplicationWillResignActiveNotification,
                                       NSProcessInfoPowerStateDidChangeNotification, NSProcessInfoThermalStateDidChangeNotification,
                                       UIAccessibilityReduceMotionStatusDidChangeNotification]) {
@@ -228,8 +231,14 @@ static CAReplicatorLayer *softCopy(void) {
     return self;
 }
 
+- (void)playerStateDidReport:(SPTPlayerState *)state {
+    // Buffering can be the only change. A steady report must not restart
+    // the clip, its sampler or its first-frame deadline.
+    if (!_stopped && _player && _advancing != (SGPlayerClockRate(state) > 0)) [self updateMotion];
+}
+
 - (void)playerStateDidChange:(SPTPlayerState *)state {
-    [self updateMotion];
+    [self playerStateDidReport:state];
 }
 
 - (void)dealloc {
@@ -424,6 +433,12 @@ static CAReplicatorLayer *softCopy(void) {
     dispatch_async(dispatch_get_main_queue(), ^{ [weakSelf updateMotion]; });
 }
 
+// The scene gate has already recorded will-deactivate, even while UIKit
+// still reports this window as active. App-wide changes use updateMotionSoon.
+- (void)sceneActivityChanged:(NSNotification *)note {
+    if (note.object && note.object == self.window.windowScene) [self updateMotion];
+}
+
 - (BOOL)clipVisible {
     if (!seen(self)) return NO;
     if (_inCover) {
@@ -434,18 +449,16 @@ static CAReplicatorLayer *softCopy(void) {
 }
 
 // Whether the clip plays: in a window with the app in front, no automatic transition, no stand-down
-// and the song not paused. A locked phone keeps the player in its window, so being in front counts as much as
+// and the song's clock advancing. A locked phone keeps the player in its window, so being in front counts as much as
 // being in one. A failure is rebuilt only while this holds, so a pause, a detachment or a stand-down cancels
 // the recovery it would have had.
 - (BOOL)mayPlay {
-    SPTPlayerState *state = SGPlayerState();
     return !_stopped && [self clipVisible] && !SGPlayerRenderHoldEnds()
-        && !SGRReduceMotion() && !SGRMotionHeldForPowerOrHeat()
-        && state.isPlaying && !state.isPaused;
+        && !SGRReduceMotion() && !SGRMotionHeldForPowerOrHeat() && _advancing;
 }
 
 - (void)updateInkMotion {
-    BOOL inkMoving = !_stopped && sg_motion == self && _clip.readyForDisplay && _player.timeControlStatus == AVPlayerTimeControlStatusPlaying;
+    BOOL inkMoving = !_stopped && _advancing && sg_motion == self && _clip.readyForDisplay && _player.timeControlStatus == AVPlayerTimeControlStatusPlaying;
     if (_inkMoving != inkMoving) {
         _inkMoving = inkMoving;
         SGRPlayerHoldField();
@@ -453,6 +466,7 @@ static CAReplicatorLayer *softCopy(void) {
 }
 
 - (void)updateMotion {
+    _advancing = SGPlayerClockRate(SGPlayerState()) > 0;
     BOOL may = [self mayPlay];
     if (may) [_player play];
     else [_player pause];

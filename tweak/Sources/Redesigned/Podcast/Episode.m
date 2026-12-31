@@ -64,15 +64,15 @@ static void addCue(NSMutableArray *cues, id text, double seconds) {
     return self;
 }
 
-+ (SGREpisodeCue *)activeIn:(NSArray<SGREpisodeCue *> *)cues position:(double)position {
-    if (!isfinite(position)) return nil;
++ (NSUInteger)nextIndexIn:(NSArray<SGREpisodeCue *> *)cues position:(double)position {
+    if (!isfinite(position)) return 0;
     NSUInteger first = 0, last = cues.count;
     while (first < last) {
         NSUInteger mid = first + (last - first) / 2;
         if (cues[mid].seconds <= position) first = mid + 1;
         else last = mid;
     }
-    return first ? cues[first - 1] : nil;
+    return first;
 }
 @end
 
@@ -80,29 +80,51 @@ static void addCue(NSMutableArray *cues, id text, double seconds) {
 - (void)setPlaybackSpeed:(NSNumber *)speed;
 @end
 
+// The first player may outlive a handoff. Once a report exists, never fall back
+// to that first player if the weak publisher has gone away.
+static id<SPTPlayer> episodePlayer(void) {
+    return SGPlayerPublicationSerial() ? SGPublishedPlayer() : SGPlayer();
+}
+
+static SPTPlayerState *episodeState(id<SPTPlayer> player) {
+    if (![player respondsToSelector:@selector(state)]) return nil;
+    SPTPlayerState *state = player.state;
+    if (player != episodePlayer() || ![state respondsToSelector:@selector(track)] ||
+        ![state.track respondsToSelector:@selector(URI)]) return nil;
+    SPTPlayerState *reported = SGPlayerState();
+    if (reported && ![SGURIString(reported.track.URI) isEqual:SGURIString(state.track.URI)]) return nil;
+    return state;
+}
+
 @implementation SGREpisode {
     __weak id<SPTPlayer> _player;
 }
 + (instancetype)current {
-    NSString *uri = SGURIString(SGPlayerState().track.URI);
+    id<SPTPlayer> player = episodePlayer();
+    NSString *uri = SGURIString(episodeState(player).track.URI);
     if (!SGSpotifyValidURI(uri, @"episode")) return nil;
     SGREpisode *episode = [self new];
     episode->_uri = [uri copy];
-    episode->_player = SGPlayer();
-    return episode.live ? episode : nil;
+    episode->_player = player;
+    return episode;
+}
+
+- (BOOL)hasCurrentPlayer {
+    id<SPTPlayer> player = _player;
+    return player && player == episodePlayer();
 }
 
 - (SPTPlayerState *)live {
-    id<SPTPlayer> player = _player;
-    if (!player || player != SGPlayer() || ![_uri isEqual:SGURIString(SGPlayerState().track.URI)] ||
-        ![player respondsToSelector:@selector(state)]) return nil;
-    SPTPlayerState *state = player.state;
+    if (!self.hasCurrentPlayer) return nil;
+    SPTPlayerState *state = episodeState(_player);
     return [_uri isEqual:SGURIString(state.track.URI)] ? state : nil;
 }
 
 - (void)seekPosition:(double)seconds duration:(double)duration {
     if (!isfinite(seconds) || !isfinite(duration) || duration <= 0) return;
-    if ([_player respondsToSelector:@selector(seekTo:)]) [_player seekTo:MIN(duration, MAX(0, seconds))];
+    id<SPTPlayer> player = _player;
+    if (self.hasCurrentPlayer && [player respondsToSelector:@selector(seekTo:)])
+        [player seekTo:MIN(duration, MAX(0, seconds))];
 }
 
 - (void)skipForward:(BOOL)forward {
@@ -128,8 +150,10 @@ static void addCue(NSMutableArray *cues, id text, double seconds) {
     if (![self.speeds containsObject:speed]) return;
     SPTPlayerOptionOverrides *options = [NSClassFromString(@"SPTPlayerOptionOverrides") new];
     [options setPlaybackSpeed:speed];
-    if ([_player respondsToSelector:@selector(setOptions:loggingParams:)]) [_player setOptions:options loggingParams:nil];
-    else [_player setOptions:options];
+    id<SPTPlayer> player = _player;
+    if (!self.hasCurrentPlayer) return;
+    if ([player respondsToSelector:@selector(setOptions:loggingParams:)]) [player setOptions:options loggingParams:nil];
+    else if ([player respondsToSelector:@selector(setOptions:)]) [player setOptions:options];
 }
 
 - (NSURLSessionDataTask *)loadTimeline:(void (^)(SGREpisodeTimeline *))ready {

@@ -22,11 +22,15 @@ SGRThemePalette *SGRThemeForPage(NSString *page) { return nil; }
 SGRThemePalette *(*SGRThemeForView)(UIView *);
 void (*SGRThemeStyle)(UIView *, UIColor *, UIColor *);
 #import "Core/SGGlass.h"
+#import "../shared/mode-color.h"
+#import "../player/mode-glass.h"
 #import "../tabbar/touch.h"
 #import "Shared/ContextMenu/SGRContextMenuRows.h"
 #import "Redesigned/Album/Album.h"
 #import "Core/SGViewTree.h"
 #import "Headers/SPTPlayer.h"
+#import "Shared/AutoMix/AutoMix.h"
+#import "Shared/AutoMix/AutoMixMark.h"
 #import "Shared/LyricsSources/LyricsSources.h"
 #import "../harness-fail.h"
 #import "../background-work.h"
@@ -101,6 +105,10 @@ static BOOL is(NSString *run) {
 }
 
 #import "Redesigned/Kit/SGRRefinements.h"
+BOOL SGAutoMixEditorAvailable(void) { return NO; }
+NSString *SGAutoMixEditorSubtitle(void) { return nil; }
+UIImage *SGAutoMixMark(CGFloat height) { return nil; }
+void SGAutoMixShowEditor(void) { HARNESS_FAIL(@"opened an unavailable AutoMix editor"); }
 NSNotificationName const SGMixDJChangedNotification = @"MixDJChanged";
 BOOL SGMixDJOn(void) { return NO; }
 UIImage *SGMixDJBadge(BOOL on, CGFloat height) { return nil; }
@@ -308,6 +316,12 @@ UIMenu *SGRLyricsStyleMenu(NSString *title) {
     return [UIMenu menuWithTitle:title image:[UIImage systemImageNamed:@"textformat"] identifier:@"lyricsStyle" options:0 children:@[choice]];
 }
 static __weak UIViewController *sg_modPanel;
+void SGShowListeningTools(void) {}
+UIMenu *SGLibrarySongMenu(NSString *uri) { return nil; }
+UIAction *SGLibraryPageAction(NSString *uri, void (^selected)(dispatch_block_t)) { return nil; }
+void SGBookmarkNow(void) {}
+UIMenuElement *SGSongSnoozeMenu(void) { return nil; }
+UIAction *SGRImmersiveAction(UIView *source) { return nil; }
 void SGRPlayerShowQueue(UIView *from, BOOL fromBar) {
     UIViewController *root = from.window.rootViewController;
     waitFor(^BOOL { return !root.presentedViewController && !root.transitionCoordinator; }, 1, ^{
@@ -2552,15 +2566,15 @@ static BOOL noIcons(UIMenuElement *item) {
 - (BOOL)application:(UIApplication *)application didFinishLaunchingWithOptions:(NSDictionary *)options {
     if (is(@"normalize")) {
         NSUserDefaults *defaults = NSUserDefaults.standardUserDefaults;
-        NSArray *all = @[@"save", @"hide", @"chapters", @"spotify", @"sound", @"audioEffects", @"songCard", @"blockSong",
-                         @"lyricsPiP", @"queue", @"lyricsSearch", @"lyricsStyle", @"customVideo", @"background", @"lyricsSource"];
+        NSArray *all = @[@"save", @"hide", @"chapters", @"lyricsLine", @"spotify", @"sound", @"audioEffects", @"songCard", @"songSnooze", @"blockSong",
+                         @"lyricsPiP", @"queue", @"listeningTools", @"libraryActions", @"bookmarkNow", @"immersive", @"autoMixTransition", @"dj", @"lyricsSearch", @"lyricsStyle", @"customVideo", @"background", @"lyricsSource"];
         for (id corrupt in @[@"not a dictionary", @{@"main": @1, @"more": @{}}]) {
             [defaults setObject:corrupt forKey:SGRKeyPlayerMenuLayout];
             check([SGRMenuLayoutForKey(SGRKeyPlayerMenuLayout) isEqual:@{@"main":all, @"more":@[], @"hidden":@[]}], @"malformed layout restores default order");
         }
         [defaults setObject:@{@"main":@[@"queue", @17, @"invalid", @"queue"], @"more":@[@"queue", @"sound", @"sound", @{}]} forKey:SGRKeyPlayerMenuLayout];
-        check([SGRMenuLayoutForKey(SGRKeyPlayerMenuLayout) isEqual:@{@"main":@[@"queue", @"save", @"hide", @"chapters", @"spotify", @"audioEffects", @"songCard", @"blockSong",
-             @"lyricsPiP", @"lyricsSearch", @"lyricsStyle", @"customVideo", @"background", @"lyricsSource"], @"more":@[@"sound"], @"hidden":@[]}], @"main wins duplicates and missing known items return in default order");
+        check([SGRMenuLayoutForKey(SGRKeyPlayerMenuLayout) isEqual:@{@"main":@[@"queue", @"save", @"hide", @"chapters", @"lyricsLine", @"spotify", @"audioEffects", @"songCard", @"songSnooze", @"blockSong",
+             @"lyricsPiP", @"listeningTools", @"libraryActions", @"bookmarkNow", @"immersive", @"autoMixTransition", @"dj", @"lyricsSearch", @"lyricsStyle", @"customVideo", @"background", @"lyricsSource"], @"more":@[@"sound"], @"hidden":@[]}], @"main wins duplicates and missing known items return in default order");
         exit(0);
     }
     if (is(@"lyrics-hold")) {

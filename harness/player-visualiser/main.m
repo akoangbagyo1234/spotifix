@@ -2,8 +2,9 @@
 // what it reads:
 //   - the Lyrics style clears the words when its source changes to lyrics that are not synced (a kept-lines
 //     notification for the playing track), instead of leaving the old source's line on screen;
+//   - stopped playback, Low Power Mode and serious heat release the display link and audio reader;
 //   - the display link asks for 60 even with Bars on a 120 Hz screen,
-//     30 with the player's lyrics open over the hills, 15 with Reduce Motion; and the hills draw
+//     30 with the player's lyrics open or at fair heat, 15 with Reduce Motion; and the hills draw
 //     60, 30 and 15 times a second in those three cases from a 120 Hz link's ticks;
 //   - the five first style ids, their order and names stay, Poster and Cut follow them, and an unknown or absent
 //     stored style reads as Hills;
@@ -42,6 +43,7 @@
 static NSString *gTrack = @"track-a";
 static NSArray<SGKaraokeLine *> *gLines;
 static NSInteger gPositionMs;
+static NSUInteger lyricReads, lyricRequests;
 static BOOL gReduceMotion;
 // The now playing artwork and its identity, nil for none; the palette's flow colors, nil for no answer.
 static UIImage *gArtwork;
@@ -69,9 +71,11 @@ UIColor *SGColorRGB(NSInteger rgb) {
 }
 NSString *SGKaraokePlayingTrack(void) { return gTrack; }
 NSArray<SGKaraokeLine *> *SGKaraokeLinesForTrack(NSString *trackID) { return [trackID isEqual:gTrack] ? gLines : nil; }
-void SGKaraokeRequestLyrics(NSString *trackID) {}
-NSInteger SGKaraokePositionMs(void) { return gPositionMs; }
-NSInteger SGKaraokeDelayMs(void) { return 0; }
+void SGKaraokeRequestLyrics(NSString *trackID) { lyricRequests++; }
+NSInteger SGKaraokePositionMs(void) { lyricReads++; return gPositionMs; }
+NSNotificationName const SGLyricsOffsetsDidChangeNotification = @"harness.lyricOffsets";
+static NSInteger gDelayMs;
+NSInteger SGKaraokeDelayMs(void) { return gDelayMs; }
 NSArray<SGKaraokeLine *> *SGRLyricsSampleLines(void) { return nil; }
 NSInteger SGRLyricsSampleLength(void) { return 1; }
 static SGAudioOutputReader outputReader;
@@ -124,14 +128,35 @@ void SGRPlayerLyricStageTakesCover(BOOL takes) { gCoverTaken = takes; }
 @implementation HarnessApplication
 @end
 
-static BOOL gPaused;
+// A stopped player can be neither playing nor paused. Exercise the two gates independently.
+static BOOL gPlaying = YES, gPaused, gBuffering, gLoading;
+static double gSpeed = 1;
 @implementation SPTPlayerState
+- (BOOL)isPlaying { return gPlaying; }
 - (BOOL)isPaused { return gPaused; }
+- (BOOL)isBuffering { return gBuffering; }
+- (BOOL)isLoading { return gLoading; }
+- (double)playbackSpeed { return gSpeed; }
+- (double)position { return gPositionMs * .001; }
+- (double)positionAsOfTimestamp { return self.position; }
 @end
 SPTPlayerState *SGPlayerState(void) {
     static SPTPlayerState *playing;
     if (!playing) playing = [SPTPlayerState new];
     return playing;
+}
+
+// Keep the requested rates independent of the Mac running the harness. The visualiser still
+// observes the system notifications and applies its own power and thermal policy.
+static BOOL gLowPower;
+static NSProcessInfoThermalState gThermal = NSProcessInfoThermalStateNominal;
+static void stubPowerState(void) {
+    Class info = object_getClass(NSProcessInfo.processInfo);
+    Method lowPower = class_getInstanceMethod(info, @selector(isLowPowerModeEnabled));
+    Method thermal = class_getInstanceMethod(info, @selector(thermalState));
+    HARNESS_CHECK(lowPower && thermal);
+    method_setImplementation(lowPower, imp_implementationWithBlock(^BOOL(id process) { return gLowPower; }));
+    method_setImplementation(thermal, imp_implementationWithBlock(^NSProcessInfoThermalState(id process) { return gThermal; }));
 }
 
 @implementation SGRPalette
@@ -365,6 +390,7 @@ int main(void) {
         HarnessApplication *application = [HarnessApplication new];
         method_setImplementation(class_getClassMethod(UIApplication.class, @selector(sharedApplication)),
             imp_implementationWithBlock(^id(id receiver) { return application; }));
+        stubPowerState();
         guardShowCover();
         optimized = YES;
         HARNESS_CHECK(!SGRPlayerVisualiserShowing() && SGRPlayerBackground() == SGRPlayerBackgroundVisualiser);
@@ -397,6 +423,62 @@ int main(void) {
         NSNotificationCenter *center = NSNotificationCenter.defaultCenter;
         [center postNotificationName:UIApplicationDidBecomeActiveNotification object:nil];
         HARNESS_CHECK([view valueForKey:@"_link"] && outputReader);
+        id<Probe> probe = (id<Probe>)view;
+        gPlaying = NO;
+        [probe playerStateDidChange:SGPlayerState()];
+        HARNESS_CHECK(![view valueForKey:@"_link"] && !outputReader && ![view valueForKey:@"_wakeTimer"]);
+        gPlaying = YES;
+        [probe playerStateDidChange:SGPlayerState()];
+        HARNESS_CHECK([view valueForKey:@"_link"] && outputReader);
+
+        // A buffering-only change can arrive without a DidChange callback.
+        // The settings sample has its own clock, but never needs stalled audio.
+        for (int stall = 0; stall < 4; ++stall) {
+            gBuffering = stall == 1;
+            gLoading = stall == 2;
+            gSpeed = stall == 0 ? 0 : stall == 3 ? NAN : 2;
+            [probe playerStateDidReport:SGPlayerState()];
+            HARNESS_CHECK(![view valueForKey:@"_link"] && !outputReader && ![view valueForKey:@"_wakeTimer"]);
+            NSUInteger heldReads = lyricReads;
+            for (int i = 0; i < 100; ++i) [probe playerStateDidReport:SGPlayerState()];
+            HARNESS_CHECK(lyricReads == heldReads && [shownWords(view) isEqual:@"hold me close"]);
+            gPositionMs = 8000;
+            [probe playerStateDidReport:SGPlayerState()];
+            HARNESS_CHECK(!shownWords(view) && ![view valueForKey:@"_link"] && !outputReader);
+            gPositionMs = 1000;
+            [probe playerStateDidReport:SGPlayerState()];
+            HARNESS_CHECK([shownWords(view) isEqual:@"hold me close"]);
+            if (gLoading) {
+                [center postNotificationName:UIApplicationWillResignActiveNotification object:nil];
+                [center postNotificationName:UIApplicationDidBecomeActiveNotification object:nil];
+                HARNESS_CHECK(![view valueForKey:@"_link"] && !outputReader);
+                [view setValue:@YES forKey:@"sample"];
+                HARNESS_CHECK([view valueForKey:@"_link"] && !outputReader);
+                [view setValue:@NO forKey:@"sample"];
+                HARNESS_CHECK(![view valueForKey:@"_link"] && [shownWords(view) isEqual:@"hold me close"]);
+            }
+            gBuffering = gLoading = NO;
+            gSpeed = 1;
+            [probe playerStateDidReport:SGPlayerState()];
+            HARNESS_CHECK([view valueForKey:@"_link"] && outputReader);
+        }
+
+        // Even a tick ahead of the queued power notification must stop work.
+        gLowPower = YES;
+        [probe tick:[view valueForKey:@"_link"]];
+        HARNESS_CHECK(![view valueForKey:@"_link"] && !outputReader && ![view valueForKey:@"_wakeTimer"]);
+        gThermal = NSProcessInfoThermalStateFair;
+        gLowPower = NO;
+        [center postNotificationName:NSProcessInfoPowerStateDidChangeNotification object:nil];
+        HARNESS_AWAIT([view valueForKey:@"_link"] && outputReader);
+        CADisplayLink *warm = [view valueForKey:@"_link"];
+        HARNESS_CHECK(CAFrameRateRangeIsEqualToRange(warm.preferredFrameRateRange, CAFrameRateRangeMake(30, 120, 30)));
+        gThermal = NSProcessInfoThermalStateSerious;
+        [center postNotificationName:NSProcessInfoThermalStateDidChangeNotification object:nil];
+        HARNESS_AWAIT(![view valueForKey:@"_link"] && !outputReader && ![view valueForKey:@"_wakeTimer"]);
+        gThermal = NSProcessInfoThermalStateNominal;
+        [center postNotificationName:NSProcessInfoThermalStateDidChangeNotification object:nil];
+        HARNESS_AWAIT([view valueForKey:@"_link"] && outputReader);
         [center postNotificationName:SGPlayerTransitionNotification object:nil];
         HARNESS_CHECK(outputReader);
         [center postNotificationName:SGPlayerTransitionEndedNotification object:nil];
@@ -410,15 +492,21 @@ int main(void) {
         [center postNotificationName:SGRPlayerVisibilityDidChangeNotification object:nil];
         HARNESS_CHECK(![view valueForKey:@"_link"] && !outputReader);
         gPositionMs = -1;
+        NSUInteger reads = lyricReads;
         [(id<Probe>)view playerStateDidReport:nil];
+        gPaused = YES;
+        [probe playerStateDidChange:SGPlayerState()];
+        [center postNotificationName:SGKaraokeLinesKeptNotification object:gTrack];
+        gPaused = NO;
+        [probe playerStateDidChange:SGPlayerState()];
         HARNESS_CHECK([shownWords(view) isEqual:@"hold me close"]);
         [center postNotificationName:UIApplicationWillResignActiveNotification object:nil];
         [center postNotificationName:UIApplicationDidBecomeActiveNotification object:nil];
-        HARNESS_CHECK(![view valueForKey:@"_link"] && !outputReader);
+        HARNESS_CHECK(lyricReads == reads && ![view valueForKey:@"_link"] && !outputReader);
         coveredWindow = nil;
         [center postNotificationName:SGRPlayerVisibilityDidChangeNotification object:nil];
         HARNESS_CHECK([view valueForKey:@"_link"] && outputReader);
-        HARNESS_CHECK(shownWords(view) == nil);
+        HARNESS_CHECK(lyricReads == reads + 1 && shownWords(view) == nil);
         gPositionMs = 1000;
         [(id<Probe>)view setMoving:NO];
         __block NSTimeInterval followed = 0;
@@ -428,12 +516,35 @@ int main(void) {
         [(id<Probe>)view playerStateDidReport:nil];
         HARNESS_CHECK(near(followed, SGRCrossfade));
         inkField.backdropChanged = nil;
+
+        // Skipping songs while interrupted should not start lyric requests for tracks we never see.
+        // Return paused: the new song has to appear without a display link or another position report.
+        [center postNotificationName:UIApplicationWillResignActiveNotification object:nil];
+        reads = lyricReads;
+        NSUInteger requests = lyricRequests;
+        NSArray *original = gLines;
+        gLines = nil;
+        gTrack = @"track-b";
+        [probe playerStateDidChange:SGPlayerState()];
+        gTrack = @"track-c";
+        gPaused = YES;
+        [probe playerStateDidChange:SGPlayerState()];
+        HARNESS_CHECK(lyricRequests == requests && lyricReads == reads && !outputReader);
+        [center postNotificationName:UIApplicationDidBecomeActiveNotification object:nil];
+        HARNESS_CHECK(lyricRequests == requests + 1 && lyricReads == reads + 1);
+        HARNESS_CHECK(![view valueForKey:@"_link"] && !outputReader && shownWords(view) == nil);
+        keep(@[line(@"back again", 0, 3000, SGKaraokeTimingLine)]);
+        HARNESS_CHECK([shownWords(view) isEqual:@"back again"]);
+        gTrack = @"track-a";
+        gLines = original;
+        gPaused = NO;
+        [probe playerStateDidChange:SGPlayerState()];
+        HARNESS_CHECK([shownWords(view) isEqual:@"hold me close"] && outputReader);
         gWindow = nil;
         [view removeFromSuperview];
         inkField = nil;
         gWindow = window;
         HARNESS_CHECK(window.screen.maximumFramesPerSecond == 120);
-        id<Probe> probe = (id<Probe>)view;
         [probe setMoving:YES];
         CADisplayLink *link = [view valueForKey:@"_link"];
         HARNESS_CHECK(link != nil);
@@ -482,7 +593,13 @@ int main(void) {
         [probe setBlurred:YES animated:NO];
         HARNESS_CHECK(drawsOf(view, clock, 120, YES) == 30);
         [probe setBlurred:NO animated:NO];
+        // The rate is cached when motion is reconciled. Deliver the real settings change
+        // without letting host display ticks advance the synthetic timeline during the wait.
+        link.paused = YES;
         gReduceMotion = YES;
+        [center postNotificationName:UIAccessibilityReduceMotionStatusDidChangeNotification object:nil];
+        HARNESS_AWAIT(CAFrameRateRangeIsEqualToRange(link.preferredFrameRateRange, CAFrameRateRangeMake(15, 120, 15)));
+        link.paused = NO;
         HARNESS_CHECK(drawsOf(view, clock, 120, YES) == 15);
         // Reduce Motion takes several three-second time constants to reach rest.
         HARNESS_CHECK(drawsOf(view, clock, 15 * 120, NO) > 1);
@@ -496,7 +613,8 @@ int main(void) {
         HARNESS_CHECK([view valueForKey:@"_link"] && drawsOf(view, clock, 1, YES) == 1);
         gReduceMotion = NO;
         // The link holds its target: down, the view goes.
-        [probe setMoving:NO];
+        [probe stopRendering];
+        HARNESS_CHECK(![view valueForKey:@"_link"] && !outputReader && ![view valueForKey:@"_wakeTimer"]);
         gWindow = nil;
         view = nil;
         probe = nil;
@@ -576,6 +694,17 @@ int main(void) {
         readAt(v, 1300);
         HARNESS_CHECK(near(inkAlpha(v, @"run"), 1));
         HARNESS_CHECK(near(inkAlpha(v, @"tonight"), 0.35));
+        gWindow = window;
+        gPaused = YES;
+        [probe playerStateDidChange:SGPlayerState()];
+        gDelayMs = 100;
+        [center postNotificationName:SGLyricsOffsetsDidChangeNotification object:nil];
+        HARNESS_CHECK(near(inkAlpha(v, @"run"), 0.35));
+        gDelayMs = 0;
+        [center postNotificationName:SGLyricsOffsetsDidChangeNotification object:nil];
+        HARNESS_CHECK(near(inkAlpha(v, @"run"), 1));
+        gWindow = nil;
+        gPaused = NO;
         readAt(v, 2699);
         HARNESS_CHECK(near(inkAlpha(v, @"neon"), 1) && near(inkAlpha(v, @"light"), 0.35));
         readAt(v, 2700);

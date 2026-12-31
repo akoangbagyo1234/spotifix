@@ -87,7 +87,11 @@ static NSUInteger inkCopies, inkWrites;
 static void measureRow(void) {
     SearchPage page = searchPage();
     page.list.accessibilityIdentifier = @"search.results";
-    ResultRow *row = resultRow(page.list, 6);
+    ResultRow *row = resultRow(page.list, 0);
+    [row.cover reportAttachment];
+    HARNESS_CHECK(!row.cover.layer.cornerRadius); // no active results yet
+    [row.cell layoutSubviews];
+    HARNESS_CHECK(row.cover.layer.cornerRadius == 6);
     RowBranch *branch = [RowBranch new];
     [row.cell.contentView addSubview:branch];
     branch.visits = 0;
@@ -96,7 +100,7 @@ static void measureRow(void) {
     branch.visits = 0;
     for (int i = 0; i < 3; i++) [row.cell layoutSubviews];
     NSLog(@"Result subtree visits: first %lu, three unchanged %lu", (unsigned long)first, (unsigned long)branch.visits);
-    HARNESS_CHECK(first == 3 && branch.visits == 9);
+    HARNESS_CHECK(first == 1 && branch.visits == 3);
 }
 
 @interface MeasuredText : NSAttributedString
@@ -270,6 +274,13 @@ static void completion(void) {
     HARNESS_CHECK([hint.currentTitle isEqual:@"adee"] && [hint.accessibilityValue isEqual:@"Bladee"]);
     HARNESS_CHECK(hint.isAccessibilityElement && (hint.accessibilityTraits & UIAccessibilityTraitButton));
     HARNESS_CHECK(CGRectGetMinX(hint.frame) > 112 && CGRectGetMaxX(hint.frame) <= 270);
+    CGRect fieldFrame = field.frame;
+    field.frame = CGRectOffset(fieldFrame, 0, -CGRectGetHeight(page.header.bounds) * 2);
+    [page.list layoutSubviews];
+    HARNESS_CHECK(hint.hidden && !CGRectIsNull(hint.frame));
+    field.frame = fieldFrame;
+    [page.list layoutSubviews];
+    HARNESS_CHECK(!hint.hidden && CGRectContainsRect(page.header.bounds, hint.frame));
     // The mock caret remains fixed. The completion must follow the text
     // when its baseline moves independently inside the search field.
     UIEdgeInsets insets = field.textContainerInset;
@@ -638,6 +649,10 @@ int main(void) { @autoreleasepool {
     layOut(list, @[album]);
     [suggestion layoutSubviews];
     expectCard(album);
+    album.cover.center = CGPointMake(24, 32);
+    HARNESS_CHECK(CGRectEqualToRect(cardOf(album).frame, album.cell.bounds));
+    album.cover.center = CGPointMake(276, 32);
+    HARNESS_CHECK(CGRectEqualToRect(cardOf(album).frame, album.cell.bounds));
     album.cover.center = CGPointMake(150, 32);
     [album.cell layoutSubviews];
     album.cover.center = CGPointMake(40, 32);
@@ -670,6 +685,35 @@ int main(void) { @autoreleasepool {
     take()(fieldFrom(UIColor.yellowColor));
     expectCard(album);
     UIColor *yellowCard = cardOf(album).backgroundColor;
+    // Account changes remove custom artwork without clearing the stock image or recycling its row.
+    Cover *portrait = [[Cover alloc] initWithFrame:album.cover.bounds];
+    [album.cover addSubview:portrait];
+    [portrait reportAttachment];
+    expected = picture();
+    portrait.image = expected;
+    void (^retired)(UIColor *) = take();
+    [portrait removeFromSuperview];
+    retired(fieldFrom(UIColor.blueColor));
+    HARNESS_CHECK(!pending.count && [cardOf(album).backgroundColor isEqual:yellowCard]);
+
+    // Moving the same bitmap to a replacement view should keep its one pending read.
+    expected = portrait.image;
+    [album.cover addSubview:portrait];
+    [portrait reportAttachment];
+    void (^moved)(UIColor *) = take();
+    Cover *replacement = [[Cover alloc] initWithImage:portrait.image];
+    [album.cover addSubview:replacement];
+    [replacement reportAttachment];
+    [portrait removeFromSuperview];
+    moved(fieldFrom(UIColor.blueColor));
+    HARNESS_CHECK(!pending.count && ![cardOf(album).backgroundColor isEqual:yellowCard]);
+    // Once drawn, the overlay clears its image before it leaves so Search can restore the stock color.
+    expected = art;
+    replacement.image = nil;
+    [replacement removeFromSuperview];
+    take()(fieldFrom(UIColor.yellowColor));
+    HARNESS_CHECK([cardOf(album).backgroundColor isEqual:yellowCard]);
+
     // Never darker than it must be: one shade lighter loses the contrast.
     CGFloat r = 0, g = 0, b = 0, a = 0;
     [yellowCard getRed:&r green:&g blue:&b alpha:&a];

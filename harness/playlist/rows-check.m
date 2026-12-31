@@ -157,8 +157,6 @@ static CGRect hairlineOf(BOOL rtl, NSString *identifier) {
     UIView *menu = [[UIView alloc] initWithFrame:CGRectMake(rtl ? 16 : 342, 10, 44, 44)];
     menu.accessibilityIdentifier = @"Components.UI.ContextMenuButton";
     [row addSubview:menu];
-    // Track.Row also has one unsuccessful Encore.ListRow search.
-    NSUInteger rowMisses = [identifier isEqual:@"Track.Row"] ? 1 : 0;
     MarkerProbe *probe = [MarkerProbe new];
     [row addSubview:probe];
     UIView *badge = [[UIView alloc] initWithFrame:CGRectMake(rtl ? 312 : 76, 34, 14, 14)];
@@ -168,40 +166,51 @@ static CGRect hairlineOf(BOOL rtl, NSString *identifier) {
     signal.accessibilityIdentifier = @"Components.UI.PlayIndicator";
     [row addSubview:signal];
     probe.reads = 0;
-    HARNESS_CHECK(applyRow(cell));
-    HARNESS_CHECK(probe.reads == rowMisses + 3);
+    HARNESS_CHECK(applyRow(cell, NO));
+    HARNESS_CHECK(probe.reads == 1);
     HARNESS_CHECK(CGRectEqualToRect(title.frame, CGRectMake(rtl ? 68 : 96, 6, 238, 22)));
     HARNESS_CHECK(CGRectEqualToRect(subtitle.frame, CGRectMake(rtl ? 68 : 94, 31, 240, 20)));
     HARNESS_CHECK(title.lineBreakMode == NSLineBreakByTruncatingTail && [subtitle.textColor isEqual:SGRSecondary()]);
     badge.hidden = signal.hidden = YES;
-    HARNESS_CHECK(applyRow(cell));
+    HARNESS_CHECK(applyRow(cell, NO));
     HARNESS_CHECK(title.frame.size.width == 258 && subtitle.frame.size.width == 258);
     UIView *holder = [[UIView alloc] initWithFrame:row.bounds];
     [row addSubview:holder];
     UIView *age = [[UIView alloc] initWithFrame:CGRectMake(rtl ? 86 : 300, 20, 16, 20)];
     age.accessibilityIdentifier = @"Components.UI.19andOverIcon";
     [holder addSubview:age];
-    HARNESS_CHECK(applyRow(cell));
+    HARNESS_CHECK(applyRow(cell, NO));
     HARNESS_CHECK(CGRectEqualToRect(title.frame, CGRectMake(rtl ? 106 : 76, 6, 220, 22)));
     HARNESS_CHECK(CGRectEqualToRect(subtitle.frame, CGRectMake(rtl ? 106 : 76, 31, 220, 20)));
     holder.hidden = YES;
-    HARNESS_CHECK(applyRow(cell));
+    HARNESS_CHECK(applyRow(cell, NO));
     HARNESS_CHECK(title.frame.size.width == 258 && subtitle.frame.size.width == 258);
     [age removeFromSuperview];
     UIView *replacement = [[UIView alloc] initWithFrame:CGRectMake(rtl ? 106 : 280, 31, 16, 16)];
     replacement.accessibilityIdentifier = age.accessibilityIdentifier;
     [row addSubview:replacement];
-    HARNESS_CHECK(applyRow(cell));
+    HARNESS_CHECK(applyRow(cell, NO));
     HARNESS_CHECK(title.frame.size.width == 258 && subtitle.frame.size.width == 200);
     title.transform = subtitle.transform = CGAffineTransformMakeScale(0.9, 0.9);
     probe.reads = 0;
-    HARNESS_CHECK(applyRow(cell) && probe.reads == rowMisses);
+    HARNESS_CHECK(applyRow(cell, NO) && probe.reads == 0);
     CALayer *line = nil;
     for (CALayer *layer in row.layer.sublayers) if (CGRectGetHeight(layer.frame) < 1) line = layer;
     if (!line || line.hidden || CGRectGetWidth(line.frame) < 1)
         HARNESS_FAIL(@"%@: the row has no hairline (%@)", rtl ? @"right to left" : @"left to right", line ? NSStringFromCGRect(line.frame) : @"none");
     HARNESS_CHECK(CGColorEqualToColor(line.backgroundColor, SGRHairline().CGColor));
-    return line.frame;
+    HARNESS_CHECK(!line.sublayers.count && !line.borderWidth);
+    HARNESS_CHECK(art.layer.cornerRadius == SGRRadiusThumb && !art.layer.borderWidth && !art.layer.sublayers.count);
+    CGRect frame = line.frame;
+    [row removeFromSuperview];
+    UIView *next = [[UIView alloc] initWithFrame:cell.bounds];
+    next.accessibilityIdentifier = identifier;
+    [cell addSubview:next];
+    HARNESS_CHECK(applyRow(cell, NO) && line.superlayer == next.layer);
+    clearPlaylistRow(cell);
+    HARNESS_CHECK(!line.superlayer && !objc_getAssociatedObject(cell, &kLineKey) && !objc_getAssociatedObject(cell, &kRowKey));
+    clearPlaylistRow(cell);
+    return frame;
 }
 
 static void expect(NSString *what, CGRect line, CGFloat from, CGFloat to) {
@@ -209,6 +218,76 @@ static void expect(NSString *what, CGRect line, CGFloat from, CGFloat to) {
         HARNESS_FAIL(@"%@: the hairline spans %.1f..%.1f, expected %.1f..%.1f", what, CGRectGetMinX(line), CGRectGetMaxX(line), from, to);
     }
     NSLog(@"[harness] %@: hairline %.1f..%.1f", what, CGRectGetMinX(line), CGRectGetMaxX(line));
+}
+
+static void checkRowReuse(BOOL rtl) {
+    UIView *cell = [[UIView alloc] initWithFrame:CGRectMake(0, 0, 402, 64)];
+    UIView *row = [[UIView alloc] initWithFrame:cell.bounds];
+    row.accessibilityIdentifier = @"Track.Row";
+    cell.semanticContentAttribute = row.semanticContentAttribute =
+        rtl ? UISemanticContentAttributeForceRightToLeft : UISemanticContentAttributeForceLeftToRight;
+    [cell addSubview:row];
+    CGRect wide = CGRectMake(0, 6, 402, 22), shortLine = CGRectMake(104, 31, 160, 20);
+    UILabel *title = [[UILabel alloc] initWithFrame:wide];
+    UILabel *subtitle = [[UILabel alloc] initWithFrame:shortLine];
+    title.accessibilityIdentifier = @"Track.Row.Content.Title";
+    subtitle.accessibilityIdentifier = @"Track.Row.Content.Subtitle";
+    title.lineBreakMode = subtitle.lineBreakMode = NSLineBreakByClipping;
+    title.textColor = UIColor.greenColor;
+    subtitle.textColor = UIColor.orangeColor;
+    [row addSubview:title];
+    [row addSubview:subtitle];
+    UIView *signal = [[UIView alloc] initWithFrame:CGRectMake(rtl ? 382 : 8, 52, 12, 12)];
+    signal.accessibilityIdentifier = @"Components.UI.PlayIndicator";
+    [row addSubview:signal];
+    NSUInteger nativeLayers = row.layer.sublayers.count;
+    HARNESS_CHECK(applyRow(cell, YES));
+    CALayer *line = objc_getAssociatedObject(cell, &kLineKey);
+    HARNESS_CHECK(line.superlayer == row.layer && !line.sublayers.count && row.layer.sublayers.count == nativeLayers + 1);
+    SGRPlaylistTextFit *first = objc_getAssociatedObject(cell, &kTitleFit);
+    SGRPlaylistTextFit *second = objc_getAssociatedObject(cell, &kSubtitleFit);
+    HARNESS_CHECK(first.ownsFrame && second && !second.ownsFrame && CGRectEqualToRect(subtitle.frame, shortLine));
+    for (int i = 0; i < 12; ++i) HARNESS_CHECK(applyRow(cell, YES));
+    HARNESS_CHECK(first == objc_getAssociatedObject(cell, &kTitleFit) && second == objc_getAssociatedObject(cell, &kSubtitleFit));
+    HARNESS_CHECK(line.superlayer == row.layer && row.layer.sublayers.count == nativeLayers + 1 && [title.textColor isEqual:UIColor.greenColor]);
+    HARNESS_CHECK(title.lineBreakMode == NSLineBreakByTruncatingTail && [subtitle.textColor isEqual:SGRSecondary()]);
+    signal.hidden = YES;
+    title.numberOfLines = 2;
+    HARNESS_CHECK(applyRow(cell, YES));
+    HARNESS_CHECK(line.superlayer == row.layer && row.layer.sublayers.count == nativeLayers + 1 && title.lineBreakMode == NSLineBreakByClipping);
+    signal.hidden = NO;
+    title.numberOfLines = 1;
+    HARNESS_CHECK(applyRow(cell, YES));
+    HARNESS_CHECK(line.superlayer == row.layer && !line.sublayers.count && row.layer.sublayers.count == nativeLayers + 1);
+    HARNESS_CHECK(title.lineBreakMode == NSLineBreakByTruncatingTail && [title.textColor isEqual:UIColor.greenColor]);
+    clearPlaylistRow(cell);
+    HARNESS_CHECK(!line.superlayer && CGRectEqualToRect(title.frame, wide) && CGRectEqualToRect(subtitle.frame, shortLine));
+    HARNESS_CHECK(title.lineBreakMode == NSLineBreakByClipping && subtitle.lineBreakMode == NSLineBreakByClipping);
+    HARNESS_CHECK([subtitle.textColor isEqual:UIColor.orangeColor]);
+
+    // A native rebind can update just one property before the next layout.
+    HARNESS_CHECK(applyRow(cell, YES));
+    title.lineBreakMode = NSLineBreakByTruncatingHead;
+    subtitle.textColor = UIColor.blueColor;
+    HARNESS_CHECK(applyRow(cell, YES));
+    HARNESS_CHECK(title.lineBreakMode == NSLineBreakByTruncatingTail && [subtitle.textColor isEqual:SGRSecondary()]);
+    [subtitle removeFromSuperview];
+    UILabel *replacement = [[UILabel alloc] initWithFrame:shortLine];
+    replacement.accessibilityIdentifier = subtitle.accessibilityIdentifier;
+    replacement.lineBreakMode = NSLineBreakByClipping;
+    replacement.textColor = UIColor.magentaColor;
+    [row addSubview:replacement];
+    HARNESS_CHECK(applyRow(cell, YES));
+    HARNESS_CHECK([subtitle.textColor isEqual:UIColor.blueColor] && subtitle.lineBreakMode == NSLineBreakByClipping);
+    HARNESS_CHECK([replacement.textColor isEqual:SGRSecondary()] && replacement.lineBreakMode == NSLineBreakByTruncatingTail);
+    // Values written by the next owner after our last layout must survive cleanup.
+    replacement.textColor = UIColor.redColor;
+    replacement.lineBreakMode = NSLineBreakByTruncatingMiddle;
+    title.frame = shortLine;
+    clearPlaylistRow(cell);
+    HARNESS_CHECK([replacement.textColor isEqual:UIColor.redColor] && replacement.lineBreakMode == NSLineBreakByTruncatingMiddle);
+    HARNESS_CHECK(title.lineBreakMode == NSLineBreakByTruncatingHead && CGRectEqualToRect(title.frame, shortLine));
+    HARNESS_CHECK(!objc_getAssociatedObject(cell, &kTitleFit) && !objc_getAssociatedObject(cell, &kSubtitleFit));
 }
 
 int main(int argc, char *argv[]) {
@@ -221,6 +300,8 @@ int main(int argc, char *argv[]) {
         expect(@"left to right", hairlineOf(NO, @"Encore.ListRow"), 76, 386);
         expect(@"right to left", hairlineOf(YES, @"Encore.ListRow"), 16, 326);
         expect(@"liked artist", hairlineOf(NO, @"Track.Row"), 76, 386);
+        checkRowReuse(NO);
+        checkRowReuse(YES);
         NSLog(@"[harness] PASS rows");
         fprintf(stderr, "[harness] PASS rows\n");
     }

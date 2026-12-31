@@ -78,6 +78,36 @@ source, for the mutation checks (overwrite, delete without the list, a numbering
 deleting without the identity, and a recursive delete all fail).
 It does not cover the picker, the page or Spotify's own scan of Documents.
 
+## Local Library
+
+The regular Mac run also calls `pages-build.sh`. Its fixtures cover embedded track and disc
+numbers, album credits, missing tags, compilations, distinct editions, and a FLAC picture
+read on demand. The library check uses the real grid and controllers with a test palette
+and navigation stack. It exercises rapid search changes, opening an album with two discs
+and switching to All Songs. The playback checks submit ordered and shuffled contexts to
+a test player and exercise queued file assignments, replacement and session changes.
+The native playback fixture uses temporary files and a local Spotify index double.
+It checks path-to-URI lookup and reverse verification, delayed indexing, mixed albums,
+task and player confirmation, playback indicators, conflicts, queue operations and
+account changes. The transport check exercises real method forwarding, cancellation
+and timeouts. The loading indicator fixture covers motion, reuse and restoration.
+
+For the optional iPhone simulator preview, run `BUILD_DIR="$(mktemp -d)" bash pages-build.sh <udid>`
+from this directory with a booted simulator. The preview uses generated artwork and a
+sample library. It checks the album grid, artist shelf, folder and import entry.
+
+On an iPhone, open Your Library → Local Files from both list and grid. Confirm Albums
+opens directly, the list icon opens Spotify’s original list, and Back returns to Your
+Library. Check a regular playlist named Local Files still opens normally. Import copies
+with different editions and one untagged track. Check Albums by title, artist and recent
+import, and find the untagged file by name in All Songs. Verify the first and last rows
+remain reachable while the mini-player is showing. Before opening Spotify’s own Local
+Files, play a fresh import, tap a track midway through an album and try Shuffle. Check
+the second disc, Up Next, lock-screen controls, scrubbing and headphone disconnect.
+Verify Spotify?s normal mini-player, full player and queue all show the same track.
+Switch local audio off and verify the settings shortcut. Repeat with an album
+containing a mix of previously played and freshly imported songs.
+
 ## Edit info in the simulator
 
 `sim/build-sim.sh <udid>` builds `EditInfoMenu.x` and `LocalFiles.m` as the tweak compiles them into an

@@ -27,6 +27,7 @@
 #import "Player.h"
 #import "Shared/AnimatedArtwork/AnimatedArtwork.h"
 #import "Shared/Player/PlayerEvents.h"
+#import "Shared/Player/SGPlayerClock.h"
 #import "Shared/Player/SGPlayingArtwork.h"
 #import "Redesigned/Kit/SGRAnimatedCovers.h"
 
@@ -142,10 +143,10 @@ void SGRPlayerFieldMorphChanged(id morph, BOOL active) {
 }
 
 SGRPlayerBackgroundKind SGRPlayerBackground(void) {
+    // A mode inherits the ordinary player until the listener chooses a background in that mode.
     if (SGCurrentVisualMode()) {
-        NSInteger mode = SGInt(SGKeyModePlayerBackground, SGRPlayerBackgroundScene);
-        return mode >= SGRPlayerBackgroundStill && mode <= SGRPlayerBackgroundScene ?
-            (SGRPlayerBackgroundKind)mode : SGRPlayerBackgroundScene;
+        NSInteger mode = SGInt(SGKeyModePlayerBackground, -1);
+        if (mode >= SGRPlayerBackgroundStill && mode <= SGRPlayerBackgroundScene) return (SGRPlayerBackgroundKind)mode;
     }
     NSInteger kind = SGInt(SGRKeyPlayerBackground, -1);
     if (kind >= SGRPlayerBackgroundStill && kind <= SGRPlayerBackgroundPhoto) return kind;
@@ -340,12 +341,16 @@ BOOL SGRPlayerNoClipHoldEnabled(void) {
         !SGRPlayerStillOn() && !SGRPlayerAnimatedVisualiserOn() && SGRPlayerNoClipBackground() != SGRPlayerBackgroundStill;
 }
 
-// A paused song holds the colors still, the way it rests the cover (PlayerArtwork.x), and so does what lies over
+// Remember the playback clock separately from visibility and any overlay.
+// Buffering can stop or restart the clock without a playerStateDidChange:.
+static BOOL sg_fieldAdvancing;
+
+// A stopped clock holds the colors still, and so does what lies over
 // the field: an animated artwork's clip, which covers it (PlayerMotion.x), or the Visualizer's hills, which are
 // the one thing moving.
 static BOOL fieldHeld(BOOL withoutClip) {
-    SPTPlayerState *state = SGPlayerState();
-    return sg_field.offscreen || !state.isPlaying || state.isPaused ||
+    sg_fieldAdvancing = SGPlayerClockRate(SGPlayerState()) > 0;
+    return sg_field.offscreen || !sg_fieldAdvancing ||
         SGRPlayerMotionShowing() || SGRPlayerVisualiserShowing() || SGRPlayerBackdropShowing() ||
         (withoutClip && SGRPlayerNoClipHoldEnabled());
 }
@@ -681,6 +686,11 @@ static char kTrackMetadataKey;
     NSString *_track;
 }
 
+- (void)playerStateDidReport:(SPTPlayerState *)state {
+    if (sg_field && sg_fieldAdvancing != (SGPlayerClockRate(state) > 0))
+        sg_field.motionHeld = fieldHeld(SGRPlayerTrackHasNoClip());
+}
+
 - (void)playerStateDidChange:(SPTPlayerState *)state {
     SGRPlayerHoldField();
     NSString *track = SGURIString(state.track.URI);
@@ -723,6 +733,13 @@ static SGRPlayerCoverWatcher *sg_coverWatcher;
     SGRedesignForceFlags(@"player", flags);
     if (!SGRedesignedUI()) return;
     %init;
+    [NSNotificationCenter.defaultCenter addObserverForName:SGVisualModeDidChange object:nil queue:nil usingBlock:^(NSNotification *note) {
+        ++sg_backgroundGeneration;
+        discardPreparedField();
+        if (sg_field.window) reconcileField(YES);
+        else SGRPlayerBackgroundDidChange();
+        SGRBackdropInkFollow(0);
+    }];
     for (NSNotificationName name in @[UIApplicationWillResignActiveNotification, UIApplicationDidEnterBackgroundNotification]) {
         [NSNotificationCenter.defaultCenter addObserverForName:name object:nil queue:nil usingBlock:^(NSNotification *note) {
             sg_resigned = YES;

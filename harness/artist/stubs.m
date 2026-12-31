@@ -1,10 +1,14 @@
 #import "../shared/redesigned-page-stubs.m"
+#import "../shared/mode-color.h"
 #import "../shared/no-music-spectrum.h"
 #import "../shared/no-artist-profile.h"
 
 #import "../album/motion-player-double.h"
 #import "Shared/Haptics/Haptics.h"
 #import "Redesigned/Home/Home.h"
+#import "Shared/LocalArtists/LocalArtists.h"
+// This fixture has no imported files. The local-artist harness covers matching.
+SGLocalArtistCatalog *SGLocalArtistReleases(NSString *uri, NSString *name, NSArray *titles, dispatch_block_t updated) { return nil; }
 NSNumber *SGAlbumCoverGeneration(NSString *uri) { return nil; }
 NSURL *SGAlbumCoverPassiveStillURL(NSString *uri) { return nil; }
 NSDictionary *SGAlbumCoverPeekRecord(NSString *uri) { return nil; }
